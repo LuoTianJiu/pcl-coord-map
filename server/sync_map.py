@@ -12,6 +12,7 @@ import http.client
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -31,6 +32,9 @@ BASE_DIR = Path(__file__).resolve().parent
 OUT_DIR = BASE_DIR / "mapdata"
 TILES_DIR = OUT_DIR / "tiles"
 ICONS_DIR = OUT_DIR / "images" / "icon" / "registered"
+HISTORY_DIR = OUT_DIR / "history"
+TACTICAL_DIR = OUT_DIR / "tactical"
+ORIG_DIR = BASE_DIR / "orig-web"
 MANIFEST_PATH = OUT_DIR / "manifest.json"
 LOCK_PATH = OUT_DIR / "sync.lock"
 
@@ -224,7 +228,7 @@ def split_markers(markers_path: Path, out_dir: Path) -> tuple[int, int]:
     return len(index), total
 
 
-def collect_icon_names(markers_path: Path) -> set:
+def collect_icon_names(markers_path: Path, warzone_path: Path | None = None) -> set:
     names = set()
     try:
         layers = json.loads(markers_path.read_text(encoding="utf-8"))
@@ -238,6 +242,12 @@ def collect_icon_names(markers_path: Path) -> set:
         for entry in layer.get("legend") or []:
             if entry.get("icon"):
                 names.add(str(entry["icon"]))
+    if warzone_path is not None and warzone_path.exists():
+        try:
+            text = warzone_path.read_text(encoding="utf-8")
+            names.update(re.findall(r"warzone_icon_[a-z0-9_]+", text))
+        except Exception as exc:  # noqa: BLE001
+            log(f"WARN cannot scan warzone.json icons: {exc}")
     return names
 
 
@@ -266,6 +276,276 @@ def sync_icons(names: set, old_icons: dict) -> tuple[dict, int, int]:
             errors += 1
             log(f"WARN icon {name}: {exc}")
     return new_icons, downloaded, errors
+
+
+def write_if_changed(dest: Path, data: bytes) -> tuple[bool, bool]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    old = dest.read_bytes() if dest.exists() else None
+    if old == data:
+        return False, True
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+    return True, False
+
+
+def sync_file(src_path: str, dest: Path, transform=None, timeout: int = 30) -> tuple[bool, int]:
+    try:
+        status, _, body = request("GET", src_path)
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN fetch {src_path}: {exc}")
+        return False, 0
+    if status != 200 or not body:
+        log(f"WARN fetch {src_path}: HTTP {status}")
+        return False, 0
+    if transform is not None:
+        body = transform(body)
+    write_if_changed(dest, body)
+    return True, len(body)
+
+
+def patch_json_settings() -> None:
+    wp = TILES_DIR / WORLD / "settings.json"
+    try:
+        doc = json.loads(wp.read_text(encoding="utf-8"))
+        pt = doc.setdefault("player_tracker", {})
+        np = pt.setdefault("nameplates", {})
+        np["heads_url"] = "/images/icon/player.png"
+        wp.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN patch world settings: {exc}")
+
+    rp = TILES_DIR / "settings.json"
+    try:
+        doc = json.loads(rp.read_text(encoding="utf-8"))
+
+        def walk(obj):
+            if isinstance(obj, dict):
+                for k, v in list(obj.items()):
+                    if k == "player_list_label" and isinstance(v, str):
+                        obj[k] = "追踪玩家 ({cur})"
+                    else:
+                        walk(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    walk(v)
+
+        walk(doc)
+        rp.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN patch root settings: {exc}")
+
+
+def sync_frontend() -> None:
+    try:
+        status, _, html = request("GET", "/index.html")
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN frontend index: {exc}")
+        return
+    if status != 200 or not html:
+        log(f"WARN frontend index: HTTP {status}")
+        return
+    text = html.decode("utf-8", "ignore")
+    refs = set()
+    for attr in re.findall(r'(?:src|href)="([^"]+)"', text):
+        if attr.startswith(("http://", "https://", "//", "data:", "#", "mailto:")):
+            continue
+        rel = attr.lstrip("./")
+        if rel and ".." not in rel:
+            refs.add(rel)
+    if "/simmc-tracker.js" not in text:
+        if "</body>" in text:
+            text = text.replace("</body>", '<script src="/simmc-tracker.js"></script>\n</body>', 1)
+        else:
+            text += '\n<script src="/simmc-tracker.js"></script>\n'
+    write_if_changed(ORIG_DIR / "index.html", text.encode("utf-8"))
+
+    for rel in sorted(refs):
+        dest = ORIG_DIR / rel
+
+        def transform(body, rel=rel):
+            if rel.endswith(".js"):
+                s = body.decode("utf-8", "ignore")
+                if "window.__kmap" not in s:
+                    needle = 'this.map=x.map("map",'
+                    if needle in s:
+                        s = s.replace(needle, 'this.map=window.__kmap=x.map("map",', 1)
+                    else:
+                        log("WARN frontend: map hook needle not found")
+                note = 'f.worldList.curWorld?.player_tracker.enabled===!1?i.textContent="此世界不显示玩家位置。":'
+                if note in s:
+                    s = s.replace(note, "", 1)
+                return s.encode("utf-8")
+            return body
+
+        ok, size = sync_file("/" + rel, dest, transform)
+        log(f"frontend {rel}: {'ok' if ok else 'fail'} {size}B")
+
+    # workers/chunks referenced from the downloaded JS (e.g. geometryWorker-*.js)
+    seen = set(refs)
+    queue = [rel for rel in refs if rel.endswith(".js")]
+    while queue:
+        rel = queue.pop()
+        local = ORIG_DIR / rel
+        if not local.exists():
+            continue
+        js_text = local.read_text(encoding="utf-8", errors="ignore")
+        for name in sorted(set(re.findall(r"[A-Za-z0-9_.\-]+\.js\b", js_text))):
+            cand = "assets/" + name
+            if cand in seen:
+                continue
+            seen.add(cand)
+            ok, size = sync_file("/" + cand, ORIG_DIR / cand)
+            log(f"frontend {cand}: {'ok' if ok else 'fail'} {size}B")
+            if ok:
+                queue.append(cand)
+
+
+def sync_static_images() -> None:
+    rels = [
+        "images/clear.png",
+        "images/icon/player.png",
+        "images/icon/green-cube-smol.png",
+        "images/icon/purple-cube-smol.png",
+        "images/icon/red-cube-smol.png",
+    ]
+    rels += [f"images/armor/{i}.png" for i in range(21)]
+    rels += [f"images/health/{i}.png" for i in range(21)]
+    ok_count = 0
+    for rel in rels:
+        ok, _ = sync_file("/" + rel, OUT_DIR / rel)
+        if ok:
+            ok_count += 1
+    log(f"static images: {ok_count}/{len(rels)} ok")
+
+
+def sync_warzone() -> None:
+    ok, size = sync_file(f"/tiles/{WORLD}/warzone.json", TILES_DIR / WORLD / "warzone.json")
+    log(f"warzone.json: {'ok' if ok else 'fail'} {size / 1048576:.1f}MB")
+
+
+def sync_history() -> None:
+    idx_dest = HISTORY_DIR / WORLD / "index.json"
+    ok, _ = sync_file(f"/history/{WORLD}/index.json", idx_dest)
+    if not idx_dest.exists():
+        return
+    try:
+        doc = json.loads(idx_dest.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN history index parse: {exc}")
+        return
+    snaps = doc.get("snapshots") or []
+    blobs = set()
+    for snap in snaps:
+        for b in snap.get("layers") or []:
+            if b:
+                blobs.add(str(b))
+        if snap.get("warzone"):
+            blobs.add(str(snap["warzone"]))
+    valid = {b for b in blobs if re.fullmatch(r"[0-9a-f]{8,64}", b)}
+    blob_dir = HISTORY_DIR / WORLD / "blobs"
+    blob_dir.mkdir(parents=True, exist_ok=True)
+    missing = [b for b in sorted(valid) if not (blob_dir / (b + ".json.gz")).exists()]
+    log(f"history: {len(snaps)} snapshots, {len(valid)} blobs, {len(missing)} missing")
+
+    def fetch_blob(b: str) -> int:
+        try:
+            status, _, body = request("GET", f"/history/{WORLD}/blobs/{b}.json.gz")
+            if status == 200 and body:
+                dest = blob_dir / (b + ".json.gz")
+                tmp = dest.with_suffix(dest.suffix + ".tmp")
+                tmp.write_bytes(body)
+                os.replace(tmp, dest)
+                return len(body)
+        except Exception:  # noqa: BLE001
+            pass
+        return -1
+
+    downloaded = errors = 0
+    total_bytes = 0
+    if missing:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            futs = {ex.submit(fetch_blob, b): b for b in missing}
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res >= 0:
+                    downloaded += 1
+                    total_bytes += res
+                else:
+                    errors += 1
+    pruned = 0
+    for f in blob_dir.iterdir():
+        if not f.is_file() or not f.name.endswith(".json.gz"):
+            continue
+        b = f.name[:-len(".json.gz")]
+        if b not in valid:
+            try:
+                f.unlink()
+                pruned += 1
+            except Exception:  # noqa: BLE001
+                pass
+    log(f"history synced: downloaded={downloaded} pruned={pruned} errors={errors} {total_bytes / 1048576:.1f}MB")
+
+
+def sync_tactical() -> None:
+    idx_dest = TACTICAL_DIR / WORLD / "index.json"
+    ok, _ = sync_file(f"/tactical/{WORLD}/index.json", idx_dest)
+    if not idx_dest.exists():
+        return
+    try:
+        doc = json.loads(idx_dest.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN tactical index parse: {exc}")
+        return
+    hours = []
+    for h in doc.get("hours") or []:
+        s = str(h)
+        if re.fullmatch(r"\d{10,16}", s):
+            hours.append(s)
+    hours = sorted(set(hours))
+    log(f"tactical: {len(hours)} hour(s)")
+
+    for sub, ext, workers in (("kills", ".json", 8), ("tracks", ".json.gz", 8)):
+        d = TACTICAL_DIR / WORLD / sub
+        d.mkdir(parents=True, exist_ok=True)
+        missing = [h for h in hours if not (d / (h + ext)).exists()]
+
+        def fetch_one(h: str, sub=sub, ext=ext, d=d) -> int:
+            try:
+                status, _, body = request("GET", f"/tactical/{WORLD}/{sub}/{h}{ext}")
+                if status == 200 and body:
+                    dest = d / (h + ext)
+                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp.write_bytes(body)
+                    os.replace(tmp, dest)
+                    return len(body)
+            except Exception:  # noqa: BLE001
+                pass
+            return -1
+
+        downloaded = errors = 0
+        total_bytes = 0
+        if missing:
+            log(f"tactical {sub}: downloading {len(missing)} file(s)")
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(fetch_one, h): h for h in missing}
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    if res >= 0:
+                        downloaded += 1
+                        total_bytes += res
+                    else:
+                        errors += 1
+        allowed = {h + ext for h in hours}
+        pruned = 0
+        for f in d.iterdir():
+            if f.is_file() and f.name not in allowed and not f.name.endswith(".tmp"):
+                try:
+                    f.unlink()
+                    pruned += 1
+                except Exception:  # noqa: BLE001
+                    pass
+        log(f"tactical {sub}: downloaded={downloaded} pruned={pruned} errors={errors} {total_bytes / 1048576:.1f}MB")
 
 
 def main() -> int:
@@ -297,15 +577,23 @@ def main() -> int:
         sync_json(f"/tiles/{WORLD}/settings.json", TILES_DIR / WORLD / "settings.json")
         markers_path = TILES_DIR / WORLD / "markers.json"
         markers_ok = sync_json(f"/tiles/{WORLD}/markers.json", markers_path)
+        sync_warzone()
+        patch_json_settings()
         icons_total = icons_new = icons_err = 0
         new_icons = {}
         if markers_ok:
-            icon_names = collect_icon_names(markers_path)
+            icon_names = collect_icon_names(markers_path, TILES_DIR / WORLD / "warzone.json")
             new_icons, icons_new, icons_err = sync_icons(icon_names, old_icons)
             icons_total = len(icon_names)
             log(f"icons: {icons_total} total, {icons_new} updated, {icons_err} errors")
             layer_count, split_bytes = split_markers(markers_path, TILES_DIR / WORLD / "markers")
             log(f"markers split: {layer_count} layers, {split_bytes / 1024:.0f}KB raw")
+
+        # 1b) original squaremap frontend + history/tactical data
+        sync_frontend()
+        sync_static_images()
+        sync_history()
+        sync_tactical()
 
         # 2) discover existing tiles and diff against manifest
         found = discover()

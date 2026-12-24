@@ -6,7 +6,9 @@ SQLite, and pushes updates to web viewers over WebSocket (/ws).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
+import html
 import json
 import os
 import sqlite3
@@ -401,6 +403,30 @@ async def websocket_endpoint(ws: WebSocket):
         pass
     finally:
         await hub.remove(ws)
+
+
+@app.get("/tiles/players.json")
+async def squaremap_players():
+    """Serve tracked players in the squaremap players.json schema."""
+    players = []
+    for item in list(store.latest.values()):
+        uid = str(item.get("user_id") or "").strip()
+        if not uid:
+            continue
+        uuid = hashlib.md5(uid.encode("utf-8")).hexdigest()
+        players.append({
+            "name": uid,
+            "uuid": uuid,
+            "world": "minecraft_overworld",
+            "display_name": html.escape(uid),
+            "x": item.get("x", 0),
+            "y": item.get("y") if item.get("y") is not None else 0,
+            "z": item.get("z", 0),
+            "yaw": 0,
+            "armor": 0,
+            "health": 20,
+        })
+    return {"max": 1200, "players": players}
 
 
 if (MAP_DIR / "tiles").is_dir():

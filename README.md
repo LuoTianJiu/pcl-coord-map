@@ -6,7 +6,8 @@
 - **百宝箱 → 千万别点**：开启 / 关闭坐标采集（开启后按钮显示「千万别点 · 采集中」）
 - 采集：在 PCL 进程内 GDI 截取固定区域 → 模板匹配识别 MC 两种字体（默认 `ascii.png` 与 Unicode `Unifont`）的 `x, y, z` → HTTP POST 到后端
 - 后端：FastAPI + WebSocket + SQLite；网页用 Leaflet（`CRS.Simple`，与 squaremap 相同的坐标换算）
-- 网页地图完整移植了原 squaremap 网页的叠加层：控制核心（区块）、国家名称、城市列表/图标、前哨站、地形、资源、出生点、世界边界，可勾选开关
+- **网页地图已完整复刻原站**（`http://texture.simpfun.cn:44565/` 的前端与全部数据镜像到本机）：搜索、图层与图例、国家/城市/领地详情、战区着色渲染、历史快照回溯、战场回放、地形资源等原站功能全部可用；我们的玩家追踪点叠加在地图上（只显示名称，点击显示坐标），玩家列表同步为追踪玩家
+- 保留原自研精简页在 `/tracker`（玩家点 + 图层勾选 + 手机端底部抽屉），作为备用视图
 
 ## 端口
 
@@ -16,7 +17,17 @@
 
 ## 网页地图（前端）
 
-- 瓦片：`/tiles/minecraft_overworld/{z}/{x}_{y}.webp`（512px，zoom 0~3，额外放大 2 级）；同步时 PNG 会转成 WebP（体积约 PNG 一半），nginx 缓存 1 小时
+- 首页 `/`：原站 squaremap 前端镜像（`orig-web/`）。`sync_map.py` 每次同步原站 `index.html`、`assets/index-*.js` / `.css`、`favicon.ico`、worker 文件（如 `geometryWorker-*.js`，自动从 JS 里扫描发现）；JS 只做两处小补丁：暴露地图实例 `window.__kmap` 给追踪脚本、隐藏「此世界不显示玩家位置」提示
+- 追踪脚本 `server/orig/simmc-tracker.js`（部署到 `orig-web/simmc-tracker.js`，由注入到首页的 `<script>` 加载）：连 `/ws` 画玩家圆点（名称常驻、点击弹出名称+坐标），坐标换算 `latLng(-z/8, x/8)` 与原站一致；玩家列表通过后端动态 `GET /tiles/players.json` 提供（squaremap players.json 格式，头像用本地 `/images/icon/player.png`）
+- `/tracker`：保留之前自研的精简追踪页（`server/web/index.html`），功能与上面一致，手机端为底部抽屉
+- 原站功能（已全部镜像）：
+  - 搜索框：搜国家/城市/标记点（如「东宁」「曹操」）
+  - 侧边栏：国家排行与详情（战争积分、首都、城市、领地、国土区块数，点击可定位）、图层开关 + 图例、玩家列表（显示追踪玩家，点击定位）、历史快照时间轴
+  - 地图渲染：战区领土着色 + 国家/城市名称与积分标注、控制核心、领地/领土/资源/出生点/世界边界等 25 个图层、点击领地/城市查看详情
+  - 战场回放：击杀/轨迹/统计回放（时间轴、1×/10×/60× 速度）
+  - 历史回溯：506 个历史快照（约 1531 个 gzip 数据块），切换到旧快照约需数秒加载数据
+  - 手机端：原站自带响应式布局（底部抽屉 + 国家/图层/玩家/历史标签页 + 搜索）
+- 瓦片：`/tiles/minecraft_overworld/{z}/{x}_{y}.webp`（512px，zoom 0~3，额外放大 2 级）；同步时 PNG 会转成 WebP（体积约 PNG 一半），nginx 缓存 1 小时；原站前端请求 `.png` 时由 nginx 内部重写到 `.webp`（返回 `image/webp`）
 - 坐标换算：`toLatLng(x,z) = latLng(-z/8, x/8)`（`8 = 2^zoom.max = 8`）；瓦片 `tileSize=512`、`maxNativeZoom=3`
 - **缩放**：`zoomSnap=0.25`、`zoomDelta=0.5`、`wheelPxPerZoomLevel=160` 滚轮平滑缩放；`image-rendering: pixelated` 放大后保持像素清晰；单击地图不再误触发缩放
 - **图层**（左侧「图层」面板；勾选状态自动保存到服务器 `/api/layer-prefs`，所有人/换设备打开都按保存的来，默认值沿用上游 `hide` 开关）：
@@ -40,9 +51,13 @@
 | 路径 | 说明 |
 |---|---|
 | `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`GET/POST /api/layer-prefs`、`WS /ws`、`/api/admin/*` 管理接口（需 `X-Admin-Token`） |
-| `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片（转 WebP）、`settings.json`、`markers.json`（拆分为 `markers/*.json`）、注册图标；ETag 增量，并发 HEAD |
-| `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.webp`，约 1375 张 / ~77MB（WebP 后整包 mapdata 从 135MB 降到 77MB））+ `markers/` + `settings.json` |
-| `mapdata/images/icon/registered/` | 21 个注册图标 |
+| `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片（转 WebP）、`settings.json`、`markers.json`（拆分为 `markers/*.json`）、注册图标、原站前端静态资源（含 worker）、`warzone.json`、历史快照 `history/`、战场数据 `tactical/`；ETag 增量，并发下载 |
+| `orig-web/` | 原站前端镜像（`index.html`、`assets/`、`favicon.ico`）+ 注入的 `simmc-tracker.js`（约 360KB） |
+| `orig/simmc-tracker.js` | 仓库源码：注入原站首页的玩家追踪脚本 |
+| `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.webp`，约 1375 张 / ~80MB）+ `markers/` + `settings.json` + `warzone.json`（3.1MB） |
+| `mapdata/history/` | 历史快照镜像：`minecraft_overworld/index.json` + `blobs/*.json.gz`（506 个快照 / 1531 个块 / ~111MB） |
+| `mapdata/tactical/` | 战场回放数据镜像：`minecraft_overworld/index.json` + `kills/*.json` + `tracks/*.json.gz`（162 小时 / ~146MB） |
+| `mapdata/images/` | 21 个注册图标 + `clear.png`、`icon/player.png`、`icon/*-cube-smol.png`、`armor/0-20.png`、`health/0-20.png` |
 | `data/positions.db` | SQLite 坐标历史（保留 7 天，自动清理） |
 | `data/layer-prefs.json` | 网页图层勾选设置（服务器端保存，所有人共享） |
 | `data/blocked-users.json` / `data/admin-token.txt` | 被删除用户的忽略名单 / 管理接口 token（不出现在前端） |
@@ -50,11 +65,11 @@
 | `deploy/` | systemd 与 nginx 配置 |
 
 - systemd：`simmc-track.service`（uvicorn `127.0.0.1:44567`，约 35MB 内存，`MemoryMax=256M`）
-- nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/tiles/`、`/images/`、`/vendor/` 直读静态文件（带缓存），其余反代 44567（WebSocket upgrade），开启 gzip（含 `text/javascript`）
+- nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/` 读 `orig-web/` 原站前端；`/tiles/`（含 `.png → .webp` 重写）、`/history/`、`/tactical/`、`/images/`、`/assets/`、`/vendor/` 直读静态文件（带缓存）；`/tiles/players.json` 反代到后端动态生成；`/api/`、`/ws` 反代 44567；`= /tracker` 返回自研追踪页；`/downloads/` 404；开启 gzip（含 `text/javascript`）
 - cron（`crontab -l`）：
   - `*/30 * * * *`：每 30 分钟同步一次
   - `55-59 19 * * *` + `0-10 20 * * *`：每天 19:55–20:10 每分钟同步一次
-  - 命令均为 `/srv/simmc-track/venv/bin/python /srv/simmc-track/sync_map.py >> /var/log/simmc-track-sync.log 2>&1`（单次增量约 10~20s）
+  - 命令均为 `/srv/simmc-track/venv/bin/python /srv/simmc-track/sync_map.py >> /var/log/simmc-track-sync.log 2>&1`（首次全量约 3.5 分钟；之后增量约 15~35s，包含历史/战场新文件只下载缺失项）
 
 常用命令：
 
@@ -173,7 +188,9 @@ powershell -ExecutionPolicy Bypass -File .\pcl-plugin\uninstall-full.ps1 -Target
 - MC 独占全屏时 GDI 截屏可能黑屏，建议窗口化 / 无边框全屏
 - PCL-Harmony 通过内部方法打补丁；PCL 升级后若方法改名/重构需重新适配（2.99.2.0、2.13.1.1 已验证加载与 OCR 自检）
 - 识别依赖区域里是干净的坐标文本；框选区域偏离坐标行会失败或得到错误数字
-- 地图瓦片 / 图层数据每 30 分钟同步一次，每天 19:55–20:10 每分钟一次；上游新增战区等图层在常规时段最多延迟约 30 分钟出现、19:55–20:10 时段约 1 分钟出现（也可手动跑 `sync_map.py` 立即刷新）
+- 地图瓦片 / 图层 / 战区 / 历史 / 战场数据每 30 分钟同步一次，每天 19:55–20:10 每分钟一次；上游更新（含新增战区、新快照、新战场小时数据）常规时段最多延迟约 30 分钟、19:55–20:10 时段约 1 分钟（也可手动跑 `sync_map.py` 立即刷新）
+- 历史快照切换到旧时间点要拉取十几~二十几个 gzip 块（合计约数 MB），需等待几秒；原站同样如此
+- 服务器磁盘：地图数据合计约 340MB（tiles 80M + history 111M + tactical 146M + orig-web 0.4M），当前剩余约 2.6GB
 - 被删除的 ID 会进入 `data/blocked-users.json` 忽略名单，需要重新使用时调用 `/api/admin/unblock-user`
 
 ## 目录
@@ -190,5 +207,6 @@ pcl-coord-map/
 │  └─ dist/                       构建产物（PclHarmony 三件套 + plugins/CoordTracker.dll）
 └─ server/
    ├─ app.py / sync_map.py / requirements.txt
+   ├─ orig/simmc-tracker.js       注入原站首页的玩家追踪脚本
    └─ deploy/                     simmc-track.service / nginx-simmc-track.conf
 ```
