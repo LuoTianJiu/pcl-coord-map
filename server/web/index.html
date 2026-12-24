@@ -821,13 +821,13 @@
 
   let markerRefreshTimer = null;
   function nextMarkerRefreshDelay() {
-    // every minute between 19:55 and 20:10 (local time); otherwise every 30 minutes,
+    // every 30 seconds between 20:00 and 21:00 (local time); otherwise every 30 minutes,
     // aligned to :00/:30 (same cadence as the server sync cron)
     const now = new Date();
     const mins = now.getHours() * 60 + now.getMinutes();
-    const start = 19 * 60 + 55;
-    const end = 20 * 60 + 10;
-    if (mins >= start && mins <= end) return 60000;
+    const start = 20 * 60;
+    const end = 21 * 60;
+    if (mins >= start && mins < end) return 30000;
     const nextHalf = new Date(now.getTime());
     nextHalf.setSeconds(0, 0);
     if (now.getMinutes() < 30) nextHalf.setMinutes(30);
@@ -835,7 +835,7 @@
     let delay = nextHalf.getTime() - now.getTime();
     if (delay <= 0) delay = 30 * 60 * 1000;
     const next = new Date(now.getTime());
-    next.setHours(19, 55, 0, 0);
+    next.setHours(20, 0, 0, 0);
     if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1);
     const untilWindow = next.getTime() - now.getTime();
     return Math.max(5000, Math.min(delay, untilWindow));

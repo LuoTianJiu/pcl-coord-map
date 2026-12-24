@@ -38,7 +38,7 @@
   - 多边形用 Canvas 渲染；控制核心/地形/边界不挂交互以省性能；城市/前哨站/资源悬停有 tooltip
   - 兼容 squaremap 全部标记类型：`polygon` / `polyline` / `rectangle` / `circle` / `ellipse` / `icon` / `label`，支持 `tooltip` 与 `popup`；上游出现战区等新图层时会自动出现在「战况」分组（默认开关看上游 `hide`，被服务器保存的图层设置覆盖）
 - **性能优化**：
-  - markers 拆成 `markers/index.json` + 每层一个文件；默认可见图层打包后仅 ~67KB gzip，隐藏层（地形/资源）首次勾选时再加载；**每 30 分钟**（对齐 :00/:30）刷新一次索引，**每天 19:55–20:10 每分钟**刷新一次（与服务器同步节奏一致），只重新拉取时间戳变化的图层
+  - markers 拆成 `markers/index.json` + 每层一个文件；默认可见图层打包后仅 ~67KB gzip，隐藏层（地形/资源）首次勾选时再加载；**每 30 分钟**（对齐 :00/:30）刷新一次索引，**每天 20:00–21:00 每 30 秒**刷新一次（与服务器同步节奏一致），只重新拉取时间戳变化的图层
   - 瓦片 WebP 化（单张约 39KB，原 PNG 约 77~113KB）+ 1 小时缓存；/vendor/ 由 nginx 直出并缓存 30 天；nginx gzip 覆盖 `text/javascript`（leaflet.js 144KB → 42KB）
   - 首屏先加载瓦片，等地图 `load` 后再拉 layering 数据；去掉面板 `backdrop-filter`（避免拖动地图时每帧重算模糊）
 - 玩家数据：WebSocket `/ws` 快照 + 增量；只显示每位玩家最新位置，地图上小球点常驻只显示名称，**点击小球**弹出的气泡才显示名称 + 坐标（实时更新）；不画历史轨迹；右侧玩家列表点击定位，带玩家 ID 搜索框
@@ -68,8 +68,9 @@
 - nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/` 读 `orig-web/` 原站前端；`/tiles/`（含 `.png → .webp` 重写）、`/history/`、`/tactical/`、`/images/`、`/assets/`、`/vendor/` 直读静态文件（带缓存）；`/tiles/players.json` 反代到后端动态生成；`/api/`、`/ws` 反代 44567；`= /tracker` 返回自研追踪页；`/downloads/` 404；开启 gzip（含 `text/javascript`）
 - cron（`crontab -l`）：
   - `*/30 * * * *`：每 30 分钟同步一次
-  - `55-59 19 * * *` + `0-10 20 * * *`：每天 19:55–20:10 每分钟同步一次
+  - `0 20 * * *`：启动 `/srv/simmc-track/venv/bin/python /srv/simmc-track/sync_burst.py`，在 20:00–21:00 内每 30 秒非阻塞触发一次 `sync_map.py`（`sync.lock` 保证重叠时跳过）
   - 命令均为 `/srv/simmc-track/venv/bin/python /srv/simmc-track/sync_map.py >> /var/log/simmc-track-sync.log 2>&1`（首次全量约 3.5 分钟；之后增量约 15~35s，包含历史/战场新文件只下载缺失项）
+  - `sync_burst.py` 的触发日志与 `sync_map.py` 输出都写入 `/var/log/simmc-track-sync.log`
 
 常用命令：
 
@@ -188,7 +189,7 @@ powershell -ExecutionPolicy Bypass -File .\pcl-plugin\uninstall-full.ps1 -Target
 - MC 独占全屏时 GDI 截屏可能黑屏，建议窗口化 / 无边框全屏
 - PCL-Harmony 通过内部方法打补丁；PCL 升级后若方法改名/重构需重新适配（2.99.2.0、2.13.1.1 已验证加载与 OCR 自检）
 - 识别依赖区域里是干净的坐标文本；框选区域偏离坐标行会失败或得到错误数字
-- 地图瓦片 / 图层 / 战区 / 历史 / 战场数据每 30 分钟同步一次，每天 19:55–20:10 每分钟一次；上游更新（含新增战区、新快照、新战场小时数据）常规时段最多延迟约 30 分钟、19:55–20:10 时段约 1 分钟（也可手动跑 `sync_map.py` 立即刷新）
+- 地图瓦片 / 图层 / 战区 / 历史 / 战场数据每 30 分钟同步一次，每天 20:00–21:00 每 30 秒一次；上游更新（含新增战区、新快照、新战场小时数据）常规时段最多延迟约 30 分钟、20:00–21:00 时段最多延迟约 30 秒（也可手动跑 `sync_map.py` 立即刷新）
 - 历史快照切换到旧时间点要拉取十几~二十几个 gzip 块（合计约数 MB），需等待几秒；原站同样如此
 - 服务器磁盘：地图数据合计约 340MB（tiles 80M + history 111M + tactical 146M + orig-web 0.4M），当前剩余约 2.6GB
 - 被删除的 ID 会进入 `data/blocked-users.json` 忽略名单，需要重新使用时调用 `/api/admin/unblock-user`
@@ -206,7 +207,7 @@ pcl-coord-map/
 │  ├─ src/OcrTest/                离线 OCR 测试工具
 │  └─ dist/                       构建产物（PclHarmony 三件套 + plugins/CoordTracker.dll）
 └─ server/
-   ├─ app.py / sync_map.py / requirements.txt
+   ├─ app.py / sync_map.py / sync_burst.py / requirements.txt
    ├─ orig/simmc-tracker.js       注入原站首页的玩家追踪脚本
    └─ deploy/                     simmc-track.service / nginx-simmc-track.conf
 ```
