@@ -13,7 +13,6 @@
 - 需要公网放行：**TCP 44566**（华为云安全组 → 入方向 → 允许 `0.0.0.0/0` 访问 44566）
 - 服务器本机 `ufw` 已放行 44566；44567 仅监听 `127.0.0.1`（uvicorn），**不需要**对外开放
 - 访问地址：`http://120.46.205.192:44566/`
-- 别人直接下载安装包：`http://120.46.205.192:44566/downloads/pcl-coord-tracker.zip`
 
 ## 网页地图（前端）
 
@@ -40,7 +39,6 @@
 | 路径 | 说明 |
 |---|---|
 | `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`WS /ws` |
-| `web/` | 前端静态页（`index.html` + 自托管 Leaflet 1.9.4 + `downloads/pcl-coord-tracker.zip`） |
 | `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片、`settings.json`、`markers.json`（并拆分为 `markers/*.json`）、注册图标；ETag 增量，并发 24 路 HEAD |
 | `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.png`，约 1375 张 / 125MB）+ `markers/` + `settings.json` |
 | `mapdata/images/icon/registered/` | 21 个注册图标 |
@@ -110,8 +108,7 @@ Remove-Item "D:\你的\PCL 目录\plugins\CoordTracker.dll"
 
 ## 发给别人（安装包）
 
-- 本地压缩包：`D:\project\new\pcl-coord-map\pcl-coord-tracker-setup.zip`（解压目录：`release\pcl-coord-tracker\`）
-- 在线下载：`http://120.46.205.192:44566/downloads/pcl-coord-tracker.zip`（文件位于服务器 `/srv/simmc-track/web/downloads/`，也在仓库 `server/web/downloads/`）
+- 安装包只在本地保存，请私下发送（QQ/网盘等）：`D:\project\new\pcl-coord-map\pcl-coord-tracker-setup.zip`（解压目录：`release\pcl-coord-tracker\`）；**不要上传到公开网页或公开仓库**
 - 压缩包内容：`安装到PCL.cmd`、`卸载.cmd`、`install.ps1`、`uninstall.ps1`、`PclHarmony.dll`、`0Harmony.dll`、`PclHarmony.Contract.dll`、`plugins\CoordTracker.dll`、`使用说明.txt`
 - 接收方步骤：退出 PCL → 解压 → 双击 `安装到PCL.cmd`（放在 PCL 目录里会自动识别；否则粘贴 PCL 目录路径）→ 启动 PCL → 百宝箱 → 今日人品 填用户 ID / 框选区域 / 保存 → 千万别点 开始采集 → 打开网页
 - 安装包不含 PCL 本体（PCL 许可不允许再分发），只含加载器与插件；服务器地址已写死在插件默认值里，接收方无需填写
@@ -137,6 +134,5 @@ pcl-coord-map/
 │  └─ dist/                       构建产物（PclHarmony 三件套 + plugins/CoordTracker.dll）
 └─ server/
    ├─ app.py / sync_map.py / requirements.txt
-   ├─ web/index.html + vendor/leaflet + downloads/pcl-coord-tracker.zip
    └─ deploy/                     simmc-track.service / nginx-simmc-track.conf
 ```
