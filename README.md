@@ -113,10 +113,21 @@ GET  /api/admin/blocked
 powershell -ExecutionPolicy Bypass -File .\pcl-plugin\install.ps1 -TargetDir "D:\你的\PCL 目录" -Force
 Copy-Item .\pcl-plugin\dist\plugins\CoordTracker.dll "D:\你的\PCL 目录\plugins\" -Force
 
-# 卸载
-powershell -ExecutionPolicy Bypass -File .\pcl-plugin\uninstall.ps1 -TargetDir "D:\你的\PCL 目录"
-Remove-Item "D:\你的\PCL 目录\plugins\CoordTracker.dll"
+# 卸载（完全清理：加载器 + 插件 + 日志 + 配置）
+powershell -ExecutionPolicy Bypass -File .\pcl-plugin\uninstall-full.ps1 -TargetDir "D:\你的\PCL 目录"
 ```
+
+安装会在 PCL 目录里新增下面这些文件（卸载时全部删掉即可，**不要只删 DLL 而留下 `exe.config` 里的注入项**）：
+
+| 文件 | 说明 |
+|---|---|
+| `PclHarmony.dll`、`0Harmony.dll`、`PclHarmony.Contract.dll` | 加载器（约 2.4MB，占空间的主要是 0Harmony.dll） |
+| `Plain Craft Launcher 2.exe.config` | 安装时生成的注入配置；若 PCL 原本没有该文件可直接删除，否则只删注入节点（uninstall 脚本会处理） |
+| `PclHarmony.log` | 加载器/插件日志，可随时删 |
+| `plugins\CoordTracker.dll` | 插件本体；`plugins\` 里没别的东西时整个文件夹可删 |
+| `PCL\PCL\coord-track.json` | 插件配置（用户 ID / 区域）；想保留配置可加 `-KeepConfig` |
+
+`Plain Craft Launcher 2.exe`、`.minecraft`、`PCL` 文件夹里 PCL 原有文件都不要动。
 
 ## 发给别人（安装包）
 
