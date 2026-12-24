@@ -208,6 +208,12 @@
   function toWorld(latlng) { return { x: latlng.lng / scale, z: -latlng.lat / scale }; }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+  function escHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
   function loadLayerPrefs() {
     try { return JSON.parse(localStorage.getItem('simmc-coord-layer-prefs') || '{}') || {}; }
     catch (e) { return {}; }
@@ -338,7 +344,7 @@
     });
     const tooltip = L.tooltip({ permanent: true, direction: 'top', offset: [0, -8], className: 'latest-label' });
     marker.bindTooltip(tooltip);
-    const entry = { color: color, marker: marker, halo: halo, tooltip: tooltip, latest: null };
+    const entry = { color: color, marker: marker, halo: halo, tooltip: tooltip, latest: null, popupBound: false };
     users.set(userId, entry);
     return entry;
   }
@@ -351,16 +357,29 @@
     return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
   }
 
-  function applyUpdate(item, opts) {
+  function playerPopupHtml(item) {
+    const yText = (item.y === null || item.y === undefined) ? '-' : escHtml(item.y);
+    return '<div class="player-popup-inner"><b>' + escHtml(item.user_id) + '</b><br>' +
+      'X ' + escHtml(item.x) + ' · Y ' + yText + ' · Z ' + escHtml(item.z) + '</div>';
+  }
+
+  function applyUpdate(item) {
     const entry = ensureUser(item.user_id);
     entry.latest = item;
     const ll = toLatLng(item.x, item.z);
     if (!map.hasLayer(entry.marker)) { entry.marker.addTo(map); entry.halo.addTo(map); }
     entry.marker.setLatLng(ll);
     entry.halo.setLatLng(ll);
-    const yText = (item.y === null || item.y === undefined) ? '' : ', ' + item.y;
+    // map label: name only; full coordinates appear in the popup after clicking the dot
     entry.tooltip.setLatLng(ll);
-    entry.tooltip.setContent(item.user_id + '  ' + item.x + yText + ', ' + item.z);
+    entry.tooltip.setContent(escHtml(item.user_id));
+    const html = playerPopupHtml(item);
+    if (!entry.popupBound) {
+      entry.marker.bindPopup(html, { className: 'map-popup', maxWidth: 280, offset: [0, -4], closeButton: true, autoPan: true });
+      entry.popupBound = true;
+    } else {
+      entry.marker.setPopupContent(html);
+    }
     renderSidebar();
   }
 
@@ -800,13 +819,42 @@
       .catch(function (err) { markerLoading = false; console.warn('markers index failed:', err); });
   }
 
+  let markerRefreshTimer = null;
+  function nextMarkerRefreshDelay() {
+    // every minute between 19:55 and 20:10 (local time); otherwise every 30 minutes,
+    // aligned to :00/:30 (same cadence as the server sync cron)
+    const now = new Date();
+    const mins = now.getHours() * 60 + now.getMinutes();
+    const start = 19 * 60 + 55;
+    const end = 20 * 60 + 10;
+    if (mins >= start && mins <= end) return 60000;
+    const nextHalf = new Date(now.getTime());
+    nextHalf.setSeconds(0, 0);
+    if (now.getMinutes() < 30) nextHalf.setMinutes(30);
+    else { nextHalf.setMinutes(0); nextHalf.setHours(now.getHours() + 1); }
+    let delay = nextHalf.getTime() - now.getTime();
+    if (delay <= 0) delay = 30 * 60 * 1000;
+    const next = new Date(now.getTime());
+    next.setHours(19, 55, 0, 0);
+    if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1);
+    const untilWindow = next.getTime() - now.getTime();
+    return Math.max(5000, Math.min(delay, untilWindow));
+  }
+
+  function scheduleMarkerRefresh() {
+    if (markerRefreshTimer) clearTimeout(markerRefreshTimer);
+    markerRefreshTimer = setTimeout(function () {
+      loadMarkerIndex();
+      scheduleMarkerRefresh();
+    }, nextMarkerRefreshDelay());
+  }
+
   let markersStarted = false;
   function startMarkersOnce() {
     if (markersStarted) return;
     markersStarted = true;
     loadMarkerIndex();
-    // keep overlay data in sync with the hourly server mirror
-    setInterval(loadMarkerIndex, 3600000);
+    scheduleMarkerRefresh();
   }
 
   // ------------------------------------------------------------- websocket
@@ -868,6 +916,7 @@
       get map() { return map; },
       get layers() { return markerLayers; },
       get users() { return users; },
+      get nextMarkerRefreshDelay() { return nextMarkerRefreshDelay(); },
       toLatLng: toLatLng
     };
   });
