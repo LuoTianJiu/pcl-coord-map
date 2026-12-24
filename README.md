@@ -246,7 +246,7 @@ pcl-coord-map/
 │  └─ dist/                       构建产物（PclHarmony 三件套 + plugins/CoordTracker.dll）
 └─ server/
    ├─ app.py / sync_map.py / sync_burst.py / auth_server.py / schema.sql / requirements.txt
-   ├─ auth-web/login.html         登录/注册/绑定 QQ 页面
+   ├─ auth-web/login.html         登录/注册页面
    ├─ orig/simmc-tracker.js       注入原站首页的玩家追踪脚本
    ├─ orig/simmc-board.js         注入原站首页的战略板与权限/管理面板
    └─ deploy/                     simmc-track.service / simmc-auth.service / nginx-simmc-track.conf
