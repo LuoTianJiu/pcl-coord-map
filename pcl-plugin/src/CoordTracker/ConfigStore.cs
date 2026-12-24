@@ -47,6 +47,8 @@ namespace CoordTracker
         [DataMember(Name = "active", Order = 0)] public string Active = "";
         [DataMember(Name = "server", Order = 1)] public string Server = DefaultServer;
         [DataMember(Name = "profiles", Order = 2)] public List<Profile> Profiles = new List<Profile>();
+        // Capture/OCR/upload interval in milliseconds (100..60000, default 1000).
+        [DataMember(Name = "capture_interval_ms", Order = 3)] public int CaptureIntervalMs = 1000;
     }
 
     internal static class ConfigStore
@@ -80,6 +82,7 @@ namespace CoordTracker
                             var cfg = (AppConfig)ser.ReadObject(ms) ?? new AppConfig();
                             if (cfg.Profiles == null) cfg.Profiles = new List<Profile>();
                             if (string.IsNullOrWhiteSpace(cfg.Server)) cfg.Server = AppConfig.DefaultServer;
+                            cfg.CaptureIntervalMs = ClampInterval(cfg.CaptureIntervalMs);
                             return cfg;
                         }
                     }
@@ -90,6 +93,14 @@ namespace CoordTracker
                 Plugin.Log("config load failed, using defaults: " + ex.Message);
             }
             return new AppConfig();
+        }
+
+        public static int ClampInterval(int value)
+        {
+            if (value <= 0) return 1000;   // missing / unset field
+            if (value < 100) return 100;
+            if (value > 60000) return 60000;
+            return value;
         }
 
         public static void Save(AppConfig config)

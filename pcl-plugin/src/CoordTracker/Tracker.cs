@@ -25,8 +25,9 @@ namespace CoordTracker
 
     internal static class Tracker
     {
-        private const int IntervalMs = 1000;
         private static readonly object Sync = new object();
+        private static int _intervalMs = 1000;
+        private static DateTime _configWriteUtc = DateTime.MinValue;
         private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
         private static volatile bool _running;
         private static Thread _worker;
@@ -62,6 +63,8 @@ namespace CoordTracker
                 _userId = profile.UserId.Trim();
                 _region = new RegionInfo { X = profile.Region.X, Y = profile.Region.Y, W = profile.Region.W, H = profile.Region.H };
                 _server = ConfigStore.ResolveServer(config);
+                _intervalMs = ConfigStore.ClampInterval(config.CaptureIntervalMs);
+                try { _configWriteUtc = File.GetLastWriteTimeUtc(ConfigStore.ConfigPath); } catch { _configWriteUtc = DateTime.MinValue; }
                 if (button != null)
                 {
                     _buttonRef = new WeakReference(button);
@@ -72,7 +75,7 @@ namespace CoordTracker
                 _worker = new Thread(Loop) { IsBackground = true, Name = "CoordTracker.Worker" };
                 _worker.Start();
                 SetButtonText(true);
-                Plugin.Log("tracking started: user=" + _userId + " region=" + _region + " server=" + _server);
+                Plugin.Log("tracking started: user=" + _userId + " region=" + _region + " server=" + _server + " interval=" + _intervalMs + "ms");
             }
         }
 
@@ -98,6 +101,7 @@ namespace CoordTracker
             while (_running)
             {
                 int started = Environment.TickCount;
+                int interval = CurrentInterval();
                 try
                 {
                     using (Bitmap bmp = ScreenCapture.Capture(_region))
@@ -127,9 +131,35 @@ namespace CoordTracker
                 }
 
                 int elapsed = Environment.TickCount - started;
-                int wait = IntervalMs - elapsed;
+                int wait = interval - elapsed;
                 if (wait > 0) Thread.Sleep(wait);
             }
+        }
+
+        /// <summary>Re-reads capture_interval_ms from the config file when it changes on disk.</summary>
+        private static int CurrentInterval()
+        {
+            try
+            {
+                string path = ConfigStore.ConfigPath;
+                if (File.Exists(path))
+                {
+                    DateTime wt = File.GetLastWriteTimeUtc(path);
+                    if (wt != _configWriteUtc)
+                    {
+                        _configWriteUtc = wt;
+                        AppConfig cfg = ConfigStore.Load();
+                        int value = ConfigStore.ClampInterval(cfg.CaptureIntervalMs);
+                        if (value != _intervalMs)
+                        {
+                            _intervalMs = value;
+                            Plugin.Log("capture interval changed to " + _intervalMs + "ms");
+                        }
+                    }
+                }
+            }
+            catch { }
+            return _intervalMs;
         }
 
         private static void SendPosition(int x, int y, int z, string raw)
