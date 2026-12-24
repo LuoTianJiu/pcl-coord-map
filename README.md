@@ -8,7 +8,7 @@
 - 后端：FastAPI + WebSocket + SQLite；网页用 Leaflet（`CRS.Simple`，与 squaremap 相同的坐标换算）
 - **网页地图已完整复刻原站**（`http://texture.simpfun.cn:44565/` 的前端与全部数据镜像到本机）：搜索、图层与图例、国家/城市/领地详情、战区着色渲染、历史快照回溯、战场回放、地形资源等原站功能全部可用；我们的玩家追踪点叠加在地图上（只显示名称，点击显示坐标），玩家列表同步为追踪玩家
 - 保留原自研精简页在 `/tracker`（玩家点 + 图层勾选 + 手机端底部抽屉），作为备用视图
-- **登录系统 + 角色权限 + 战略板**：用户名注册后即为游客；游客安静看地图（无战略板/无坐标、无任何提示）；管理员提权为成员后可查看实时坐标并绘制战略板（箭头/路线/自由轨迹/表情，可选颜色与线宽），每次绘制/删除都写入 MySQL 记录
+- **登录系统 + 账号管理 + 权限系统 + 战略板**：用户名注册后为游客（安静看地图，无战略板/无坐标、无提示）；超级管理员/管理员可在面板中创建/编辑/禁用/重置密码/强制下线/删除账号并逐项配置权限；成员可查看实时坐标并绘制战略板，每次绘制/删除与管理动作都有 MySQL 记录
 
 ## 端口
 
@@ -16,35 +16,49 @@
 - 服务器本机 `ufw` 已放行 44566；44567（主后端）与 44568（认证/战略板后端）仅监听 `127.0.0.1`（uvicorn），**不需要**对外开放；MySQL 仅本机 3306
 - 访问地址：`http://120.46.205.192:44566/`，登录页：`http://120.46.205.192:44566/login`
 
-## 登录系统与权限 / 战略板
+## 登录系统、账号管理与权限 / 战略板
 
 - **入口**：`/login`；未登录访问 `/` 会被 nginx `auth_request` 302 重定向到 `/login?next=%2F`
-- **流程**：注册（用户名 + 密码）→ 自动登录 → 角色为 **游客** → 管理员在页面右上角「管理」面板「提权为成员」→ 变为 **成员**；管理员账号（`admin`）可直接进入地图与管理用户
-- **角色权限**：
-  - 游客（注册后默认）：**安静模式**，只看到原地图（瓦片/战区/图层/历史/战场回放），不显示任何提示条或「游客模式」文字；右上角只有「用户名 + 退出」；玩家标签页隐藏、无实时玩家坐标（`/tiles/players.json` 返回空、`/ws` 拒绝连接 4403）；**看不到战略板内容**（`GET /auth-api/drawings` 返回 403，页面不创建战略板面板/不请求绘制数据）；被提权为成员后页面约 12 秒内静默刷新出战略板与玩家坐标（也可 F5）
-  - 成员：可查看实时玩家坐标（圆点 + 玩家列表 + WS 实时更新），并可在战略板上绘制/删除自己的绘制、查看绘制记录
-  - 管理员：拥有成员权限 + 右上角「管理」面板：用户列表（角色/注册时间）与提权/降级（游客 ↔ 成员，不能修改管理员账号）、全部绘制记录（创建/删除审计日志）
-- **战略板**（仅成员/管理员，右上角面板）：
-  - 工具：`箭头`（点起点+终点）、`路线`（多点折线，双击或点「完成路线」结束，Esc 取消）、`自由`（按住鼠标拖动自由绘制）、`表情`（16 个常用 emoji，选中后点击地图放置，可连续放）
-  - 样式：9 个预设颜色 + 自定义取色器；线宽 2–12；每次绘制保存到 MySQL 并记录作者/时间/类型/颜色/几何数据
-  - 同步：页面每 4 秒拉取 `/auth-api/drawings`，新增/删除自动重绘；点击记录可定位到对应绘制；成员可删除自己的绘制，管理员可删除任意绘制
-  - 记录：`drawings` 保存当前绘制；`drawing_logs` 在每次创建/删除时追加一条（操作者 `username`、动作 `create/delete`、类型、颜色、完整 `geometry`、时间），管理面板「绘制记录」可查看
+- **账号与角色**：注册只填用户名 + 密码，注册后默认为 **游客**（无任何权限，安静看地图）。角色只是权限预设，实际权限按账号单独存储：
+  - `can_view_coords` 查看实时坐标（玩家点 / 玩家列表 / WS）
+  - `can_draw` 查看战略板并绘制（箭头/路线/自由/表情，删除自己的绘制）
+  - `can_manage` 进入「账号管理」面板（管理普通账号、查看全部绘制/管理日志、切换注册开关）
+  - `is_owner` 超级管理员（账号受保护，只有超级管理员可创建/调整管理员和管理权限）
+  - 角色预设：游客（全关）、成员（坐标+绘制）、管理员（全开）
+- **账号管理面板**（右上角「管理」，需要 `can_manage`）：
+  - **用户管理**：列表显示 ID / 用户名 / 角色 / 坐标 / 绘制 / 管理 / 状态 / 注册时间；点「编辑」可修改角色、逐项勾选权限（查看坐标 / 绘制 / 账号管理）、禁用/启用、重置密码（8-72 位且包含字母和数字）、强制下线、删除账号
+  - **创建账号**：管理员直接创建用户名/密码/角色/权限的账号
+  - **绘制记录**：战略板创建/删除审计日志（成员/管理员可见）
+  - **管理日志**：所有账号管理动作（创建、改权限、禁用、重置密码、强制下线、删除、注册开关）的操作者/目标/时间/IP/详情
+  - **设置**：`允许新用户自助注册` 开关（关闭后只能由管理员创建账号）
+- **防止权限被侵占 / 安全策略**：
+  - 注册接口只接受用户名+密码，强制 `role=guest`、全部权限为 0，不能自带 role/权限字段
+  - 只有 `is_owner` 超级管理员可以创建管理员 / 授予 `can_manage` / 修改管理员账号；普通 `can_manage` 管理员只能管理普通游客/成员，不能修改自己，也不能修改其他管理员
+  - 超级管理员（`is_owner`）受保护：不能通过任何 API 被降级、禁用、重置密码、删除或强制下线；忘记密码/需要转移所有权只能用服务器 CLI `create-admin` 恢复
+  - 立即生效：撤销权限、禁用、重置密码、删除会删除该用户的所有会话（强制重新登录）；纯提权会保留会话并在页面静默生效；主后端 WS 每 15 秒重新校验 `can_view_coords`，权限被撤销后现有连接会在 15 秒内断开（4403）
+  - 密码策略：8-72 位且同时包含字母和数字；PBKDF2-HMAC-SHA256（26 万次迭代 + 随机盐）；会话 Cookie HttpOnly + SameSite=Lax，30 天，DB 只存 token 的 SHA-256，单账号最多 20 个会话
+  - 登录限速：同 IP+用户名 5 分钟内失败 10 次锁定 5 分钟（返回 429）
+  - 所有管理操作写入 `admin_logs` 审计表
+- **游客安静模式**：只看原地图，无任何提示文字；无战略板面板/内容（接口 403）、无玩家坐标/玩家列表/WS；右上角只有用户名+退出；被提权/授予权限后页面约 12 秒内静默刷新
+- **战略板**（仅 `can_draw`，右上角面板）：
+  - 工具：箭头（两点）、路线（多点，双击或「完成路线」）、自由（按住拖动）、表情（16 个常用 emoji，点击放置）
+  - 9 个预设颜色 + 自定义取色器；线宽 2–12；每 4 秒同步；成员可删自己的，`can_manage` 可删任意
+  - `drawings` 保存当前绘制；`drawing_logs` 记录每次创建/删除
 - **认证后端**：`auth_server.py`（FastAPI + PyMySQL，监听 `127.0.0.1:44568`，systemd `simmc-auth.service`），nginx `/auth-api/` 反代：
   - `POST /auth-api/register`、`/login`、`/logout`、`/change-password`
-  - `GET /auth-api/me`、`/auth-api/nginx-auth`（nginx 子请求，校验登录态返回 204）
-  - `GET/POST /auth-api/drawings`、`DELETE /auth-api/drawings/{id}`、`GET /auth-api/drawings/logs`（均仅成员/管理员）
-  - `GET /auth-api/admin/users`、`POST /auth-api/admin/set-role`（仅管理员）
+  - `GET /auth-api/me`、`/auth-api/nginx-auth`
+  - `GET/POST /auth-api/drawings`、`DELETE /auth-api/drawings/{id}`、`GET /auth-api/drawings/logs`
+  - `GET /auth-api/admin/users`、`POST /auth-api/admin/create-user`、`/admin/update-user`、`/admin/delete-user`、`/admin/force-logout`、`GET /auth-api/admin/admin-logs`、`GET/POST /auth-api/admin/settings`
 - **MySQL**（MySQL 8.0，数据库 `simmc_auth`，utf8mb4；表结构见 `server/schema.sql`）：
-  - `users(id, username UNIQUE, password_hash, role ENUM('guest','member','admin'), created_at, updated_at, last_login_at)`
-  - `sessions(token_hash PK, user_id FK, created_at, expires_at, ip, user_agent)`（cookie `simmc_session`：HttpOnly + SameSite=Lax，30 天；DB 只存 token 的 SHA-256）
-  - `drawings(id, user_id, username, kind ENUM('arrow','line','freehand','emoji'), color, width, emoji, size, geometry JSON, created_at)`
-  - `drawing_logs(id, drawing_id, user_id, username, action ENUM('create','delete'), kind, color, geometry JSON, created_at)`
-  - 数据库连接配置在 `/srv/simmc-track/data/auth-db.json`（chmod 600，不入库）；密码使用 PBKDF2-HMAC-SHA256（26 万次迭代 + 随机盐）
-  - 初始管理员账号 `admin`，初始密码由部署时生成并单独告知；重置管理员密码/再建管理员：
+  - `users(id, username UNIQUE, password_hash, role, can_view_coords, can_draw, can_manage, is_owner, disabled, created_at, updated_at, last_login_at)`
+  - `sessions(token_hash PK, user_id FK, created_at, expires_at, ip, user_agent)`
+  - `drawings`、`drawing_logs`、`admin_logs`、`settings`
+  - 数据库连接配置在 `/srv/simmc-track/data/auth-db.json`（chmod 600，不入库）
+  - 创建/重置超级管理员（会设置 `is_owner=1`，密码需 8-72 位且含字母和数字）：
     ```bash
-    cd /srv/simmc-track && ./venv/bin/python auth_server.py create-admin admin '新密码'
+    cd /srv/simmc-track && ./venv/bin/python auth_server.py create-admin <用户名> '<密码>'
     ```
-  - 主后端 `app.py` 通过同一 MySQL `sessions+users` 校验 cookie：`/tiles/players.json` 仅成员/管理员返回数据，`/ws` 非成员关闭 4403
+  - 主后端 `app.py` 通过同一 MySQL `sessions+users` 校验 cookie：`/tiles/players.json` 与 `/ws` 要求 `can_view_coords=1` 且未禁用
 
 ## 网页地图（前端）
 

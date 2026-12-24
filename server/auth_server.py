@@ -2,8 +2,8 @@
 """SimMC strategic map auth + drawing backend (MySQL).
 
 Served under /auth-api/ by nginx -> 127.0.0.1:44568.
-Roles: guest (registered) -> member (promoted by admin) -> admin.
-Guests: map yes, strategic board & live coordinates no (silent).
+Permissions are stored per user: can_view_coords / can_draw / can_manage / is_owner.
+Roles (guest/member/admin) are presets shown in the UI. Guests are silent map-only.
 """
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,6 +36,14 @@ PBKDF2_ITERATIONS = 260_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 DRAW_KINDS = ("arrow", "line", "freehand", "emoji")
+ROLE_PRESETS = {
+    "guest": {"can_view_coords": 0, "can_draw": 0, "can_manage": 0},
+    "member": {"can_view_coords": 1, "can_draw": 1, "can_manage": 0},
+    "admin": {"can_view_coords": 1, "can_draw": 1, "can_manage": 1},
+}
+LOGIN_WINDOW_SEC = 300
+LOGIN_MAX_FAILS = 10
+LOGIN_LOCK_SEC = 300
 
 try:
     import pymysql
@@ -50,6 +60,11 @@ SCHEMA_STATEMENTS = [
         username VARCHAR(32) NOT NULL,
         password_hash VARCHAR(255) NOT NULL,
         role ENUM('guest', 'member', 'admin') NOT NULL DEFAULT 'guest',
+        can_view_coords TINYINT(1) NOT NULL DEFAULT 0,
+        can_draw TINYINT(1) NOT NULL DEFAULT 0,
+        can_manage TINYINT(1) NOT NULL DEFAULT 0,
+        is_owner TINYINT(1) NOT NULL DEFAULT 0,
+        disabled TINYINT(1) NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         last_login_at DATETIME DEFAULT NULL,
@@ -101,9 +116,28 @@ SCHEMA_STATEMENTS = [
         KEY idx_logs_user (user_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    """
+    CREATE TABLE IF NOT EXISTS admin_logs (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        actor_id INT UNSIGNED DEFAULT NULL,
+        actor_username VARCHAR(32) NOT NULL,
+        action VARCHAR(32) NOT NULL,
+        target_user_id INT UNSIGNED DEFAULT NULL,
+        target_username VARCHAR(32) DEFAULT NULL,
+        detail VARCHAR(512) DEFAULT NULL,
+        ip VARCHAR(64) DEFAULT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_admin_logs_time (created_at),
+        KEY idx_admin_logs_actor (actor_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS settings (
+        k VARCHAR(64) PRIMARY KEY,
+        v VARCHAR(255) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
 ]
-
-DROP_COLUMNS = ("qq", "qq_openid", "qq_unionid", "qq_nickname", "qq_status", "qq_verified_at", "qq_verified_by")
 
 
 def load_db_config() -> dict:
@@ -143,19 +177,37 @@ def ensure_schema() -> None:
         with conn.cursor() as cur:
             for stmt in SCHEMA_STATEMENTS:
                 cur.execute(stmt)
-            # cleanup leftover QQ binding columns / table from previous versions
             cur.execute("SHOW COLUMNS FROM users")
             cols = {row.get("Field") for row in cur.fetchall()}
-            for col in DROP_COLUMNS:
-                if col in cols:
-                    cur.execute(f"ALTER TABLE users DROP COLUMN {col}")
-            cur.execute("DROP TABLE IF EXISTS oauth_states")
+            adds = [
+                ("can_view_coords", "ALTER TABLE users ADD COLUMN can_view_coords TINYINT(1) NOT NULL DEFAULT 0 AFTER role"),
+                ("can_draw", "ALTER TABLE users ADD COLUMN can_draw TINYINT(1) NOT NULL DEFAULT 0 AFTER can_view_coords"),
+                ("can_manage", "ALTER TABLE users ADD COLUMN can_manage TINYINT(1) NOT NULL DEFAULT 0 AFTER can_draw"),
+                ("is_owner", "ALTER TABLE users ADD COLUMN is_owner TINYINT(1) NOT NULL DEFAULT 0 AFTER can_manage"),
+                ("disabled", "ALTER TABLE users ADD COLUMN disabled TINYINT(1) NOT NULL DEFAULT 0 AFTER is_owner"),
+            ]
+            newly_added = False
+            for name, ddl in adds:
+                if name not in cols:
+                    cur.execute(ddl)
+                    if name == "can_view_coords":
+                        newly_added = True
+            if newly_added:
+                # migrate role-based permissions from older schema
+                cur.execute(
+                    "UPDATE users SET "
+                    "can_view_coords = IF(role IN ('member','admin'), 1, 0), "
+                    "can_draw = IF(role IN ('member','admin'), 1, 0), "
+                    "can_manage = IF(role = 'admin', 1, 0), "
+                    "is_owner = IF(role = 'admin' AND id = (SELECT MIN(id) FROM (SELECT id FROM users WHERE role = 'admin') t), 1, 0)"
+                )
+            cur.execute("INSERT IGNORE INTO settings(k, v) VALUES ('registration_enabled', '1')")
         conn.commit()
     finally:
         conn.close()
 
 
-# ---------------------------------------------------------------- helpers
+# ---------------------------------------------------------------- security helpers
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -184,13 +236,57 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+def password_problem(password: str) -> Optional[str]:
+    if len(password) < 8 or len(password) > 72:
+        return "密码长度需为 8-72 位"
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        return "密码需同时包含字母和数字"
+    return None
+
+
+# login failure throttle: key = ip|username
+_login_fails: dict[str, deque] = defaultdict(deque)
+_login_locked: dict[str, float] = {}
+_login_lock = threading.Lock()
+
+
+def login_locked(key: str) -> int:
+    now = time.time()
+    with _login_lock:
+        until = _login_locked.get(key, 0.0)
+        if until > now:
+            return int(until - now) + 1
+        if until:
+            _login_locked.pop(key, None)
+        return 0
+
+
+def login_fail(key: str) -> None:
+    now = time.time()
+    with _login_lock:
+        q = _login_fails[key]
+        while q and now - q[0] > LOGIN_WINDOW_SEC:
+            q.popleft()
+        q.append(now)
+        if len(q) >= LOGIN_MAX_FAILS:
+            _login_locked[key] = now + LOGIN_LOCK_SEC
+            q.clear()
+
+
+def login_success(key: str) -> None:
+    with _login_lock:
+        _login_fails.pop(key, None)
+        _login_locked.pop(key, None)
+
+
+# ---------------------------------------------------------------- db helpers
 USER_COLUMNS = (
-    "id, username, role, "
+    "id, username, role, can_view_coords, can_draw, can_manage, is_owner, disabled, "
     "UNIX_TIMESTAMP(created_at) * 1000 AS created_ms, "
     "UNIX_TIMESTAMP(last_login_at) * 1000 AS last_login_ms"
 )
 USER_COLUMNS_U = (
-    "u.id, u.username, u.role, "
+    "u.id, u.username, u.role, u.can_view_coords, u.can_draw, u.can_manage, u.is_owner, u.disabled, "
     "UNIX_TIMESTAMP(u.created_at) * 1000 AS created_ms, "
     "UNIX_TIMESTAMP(u.last_login_at) * 1000 AS last_login_ms"
 )
@@ -200,6 +296,10 @@ DRAW_COLUMNS = (
 )
 LOG_COLUMNS = (
     "id, drawing_id, user_id, username, action, kind, color, geometry, "
+    "UNIX_TIMESTAMP(created_at) * 1000 AS created_ms"
+)
+ADMIN_LOG_COLUMNS = (
+    "id, actor_id, actor_username, action, target_user_id, target_username, detail, ip, "
     "UNIX_TIMESTAMP(created_at) * 1000 AS created_ms"
 )
 
@@ -220,6 +320,11 @@ def user_public(row: dict) -> dict:
         "id": row.get("id"),
         "username": row.get("username"),
         "role": row.get("role"),
+        "can_view_coords": bool(row.get("can_view_coords")),
+        "can_draw": bool(row.get("can_draw")),
+        "can_manage": bool(row.get("can_manage")),
+        "is_owner": bool(row.get("is_owner")),
+        "disabled": bool(row.get("disabled")),
         "created_ms": row.get("created_ms"),
         "last_login_ms": row.get("last_login_ms"),
     }
@@ -254,6 +359,10 @@ def log_public(row: dict) -> dict:
     }
 
 
+def admin_log_public(row: dict) -> dict:
+    return dict(row)
+
+
 def current_user(request: Request) -> Optional[dict]:
     token = request.cookies.get(COOKIE_NAME)
     if not token or len(token) > 200:
@@ -273,12 +382,19 @@ def current_user(request: Request) -> Optional[dict]:
         conn.close()
 
 
-def require_user(request: Request, *, roles: Optional[tuple] = None) -> dict:
+def require_user(request: Request, *, perm: Optional[str] = None) -> dict:
     user = current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="请先登录")
-    if roles and user.get("role") not in roles:
-        raise HTTPException(status_code=403, detail="仅成员及以上可查看" if roles == ("member", "admin") else "权限不足")
+    if user.get("disabled"):
+        raise HTTPException(status_code=403, detail="账号已被禁用")
+    if perm and not user.get(perm):
+        message = {
+            "can_view_coords": "没有查看坐标的权限",
+            "can_draw": "仅成员及以上可查看战略板",
+            "can_manage": "没有账号管理权限",
+        }.get(perm, "权限不足")
+        raise HTTPException(status_code=403, detail=message)
     return user
 
 
@@ -293,7 +409,22 @@ def make_session(conn, user_id: int, request: Request) -> str:
             "VALUES (%s, %s, DATE_ADD(NOW(), INTERVAL %s DAY), %s, %s)",
             (th, user_id, SESSION_DAYS, ip, ua),
         )
+        # keep sessions bounded per user
+        cur.execute(
+            "DELETE FROM sessions WHERE user_id = %s AND token_hash NOT IN ("
+            "SELECT token_hash FROM (SELECT token_hash FROM sessions WHERE user_id = %s "
+            "ORDER BY created_at DESC LIMIT 20) keep_t)",
+            (user_id, user_id),
+        )
     return token
+
+
+def drop_user_sessions(conn, user_id: int, keep_hash: Optional[str] = None) -> None:
+    with conn.cursor() as cur:
+        if keep_hash:
+            cur.execute("DELETE FROM sessions WHERE user_id = %s AND token_hash <> %s", (user_id, keep_hash))
+        else:
+            cur.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
 
 
 def set_session_cookie(response: Response, token: str) -> None:
@@ -311,6 +442,42 @@ def err(status: int, message: str) -> JSONResponse:
     return JSONResponse({"ok": False, "error": message}, status_code=status)
 
 
+def get_setting(conn, key: str, default: str = "") -> str:
+    with conn.cursor() as cur:
+        cur.execute("SELECT v FROM settings WHERE k = %s", (key,))
+        row = cur.fetchone()
+    return str(row["v"]) if row else default
+
+
+def set_setting(conn, key: str, value: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO settings(k, v) VALUES (%s, %s) ON DUPLICATE KEY UPDATE v = VALUES(v)",
+            (key, value),
+        )
+
+
+def audit(conn, actor: dict, action: str, target: Optional[dict], detail: Any, request: Request) -> None:
+    text = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+    text = (text or "")[:512]
+    ip = (request.client.host if request.client else "")[:64]
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO admin_logs(actor_id, actor_username, action, target_user_id, target_username, detail, ip) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (actor.get("id"), actor.get("username") or "", action,
+             target.get("id") if target else None, target.get("username") if target else None,
+             text, ip),
+        )
+
+
+def get_user_row(conn, user_id: int) -> Optional[dict]:
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {USER_COLUMNS}, password_hash FROM users WHERE id = %s", (user_id,))
+        return cur.fetchone()
+
+
+# ---------------------------------------------------------------- models
 class RegisterIn(BaseModel):
     username: str
     password: str
@@ -326,9 +493,31 @@ class PasswordIn(BaseModel):
     new_password: str
 
 
-class RoleIn(BaseModel):
+class CreateUserIn(BaseModel):
+    username: str
+    password: str
+    role: str = "guest"
+    can_view_coords: Optional[bool] = None
+    can_draw: Optional[bool] = None
+    can_manage: Optional[bool] = None
+
+
+class UpdateUserIn(BaseModel):
     user_id: int
-    role: str
+    role: Optional[str] = None
+    can_view_coords: Optional[bool] = None
+    can_draw: Optional[bool] = None
+    can_manage: Optional[bool] = None
+    disabled: Optional[bool] = None
+    password: Optional[str] = None
+
+
+class UserIdIn(BaseModel):
+    user_id: int
+
+
+class SettingsIn(BaseModel):
+    registration_enabled: Optional[bool] = None
 
 
 # ---------------------------------------------------------------- app
@@ -361,7 +550,7 @@ def nginx_auth(request: Request):
         user = current_user(request)
     except Exception:  # noqa: BLE001
         return Response(status_code=401)
-    if not user:
+    if not user or user.get("disabled"):
         return Response(status_code=401)
     return Response(status_code=204)
 
@@ -369,7 +558,7 @@ def nginx_auth(request: Request):
 @app.get("/auth-api/me")
 def me(request: Request):
     user = current_user(request)
-    if not user:
+    if not user or user.get("disabled"):
         return err(401, "未登录")
     return {"ok": True, "user": user}
 
@@ -380,10 +569,13 @@ def register(body: RegisterIn, request: Request, response: Response):
     password = body.password
     if not USERNAME_RE.fullmatch(username):
         return err(400, "用户名需为 2-20 位中文、字母、数字或下划线")
-    if len(password) < 6 or len(password) > 72:
-        return err(400, "密码长度需为 6-72 位")
+    problem = password_problem(password)
+    if problem:
+        return err(400, problem)
     conn = db_conn()
     try:
+        if get_setting(conn, "registration_enabled", "1") != "1":
+            return err(403, "当前已关闭注册，请联系管理员")
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM users WHERE username = %s", (username,))
             if cur.fetchone():
@@ -398,6 +590,8 @@ def register(body: RegisterIn, request: Request, response: Response):
         set_session_cookie(response, token)
         user = {
             "id": uid, "username": username, "role": "guest",
+            "can_view_coords": False, "can_draw": False, "can_manage": False,
+            "is_owner": False, "disabled": False,
             "created_ms": int(time.time() * 1000), "last_login_ms": None,
         }
         return {"ok": True, "user": user}
@@ -412,16 +606,25 @@ def register(body: RegisterIn, request: Request, response: Response):
 def login(body: LoginIn, request: Request, response: Response):
     username = body.username.strip()
     password = body.password
+    ip = request.client.host if request.client else ""
+    key = f"{ip}|{username.lower()}"
+    wait = login_locked(key)
+    if wait > 0:
+        return err(429, f"尝试次数过多，请 {wait} 秒后再试")
     conn = db_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(f"SELECT {USER_COLUMNS}, password_hash FROM users WHERE username = %s", (username,))
             row = cur.fetchone()
         if not row or not verify_password(password, row.get("password_hash") or ""):
+            login_fail(key)
             return err(401, "用户名或密码错误")
+        if row.get("disabled"):
+            return err(403, "账号已被禁用，请联系管理员")
+        login_success(key)
+        token = make_session(conn, row["id"], request)
         with conn.cursor() as cur:
             cur.execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (row["id"],))
-            token = make_session(conn, row["id"], request)
         conn.commit()
         set_session_cookie(response, token)
         row["last_login_ms"] = int(time.time() * 1000)
@@ -455,17 +658,19 @@ def logout(request: Request, response: Response):
 @app.post("/auth-api/change-password")
 def change_password(body: PasswordIn, request: Request):
     user = require_user(request)
-    if len(body.new_password) < 6 or len(body.new_password) > 72:
-        return err(400, "新密码长度需为 6-72 位")
+    problem = password_problem(body.new_password)
+    if problem:
+        return err(400, problem)
     conn = db_conn()
     try:
+        row = get_user_row(conn, user["id"])
+        if not row or not verify_password(body.old_password, row["password_hash"]):
+            return err(400, "原密码错误")
+        token = request.cookies.get(COOKIE_NAME) or ""
         with conn.cursor() as cur:
-            cur.execute("SELECT password_hash FROM users WHERE id = %s", (user["id"],))
-            row = cur.fetchone()
-            if not row or not verify_password(body.old_password, row["password_hash"]):
-                return err(400, "原密码错误")
             cur.execute("UPDATE users SET password_hash = %s WHERE id = %s",
                         (hash_password(body.new_password), user["id"]))
+        drop_user_sessions(conn, user["id"], keep_hash=sha256_hex(token) if token else None)
         conn.commit()
         return {"ok": True}
     except Exception as exc:  # noqa: BLE001
@@ -541,7 +746,7 @@ async def _read_json(request: Request) -> Any:
 
 @app.get("/auth-api/drawings")
 def list_drawings(request: Request):
-    require_user(request, roles=("member", "admin"))
+    require_user(request, perm="can_draw")
     conn = db_conn()
     try:
         with conn.cursor() as cur:
@@ -554,7 +759,7 @@ def list_drawings(request: Request):
 
 @app.post("/auth-api/drawings")
 async def create_drawing(request: Request):
-    user = require_user(request, roles=("member", "admin"))
+    user = require_user(request, perm="can_draw")
     payload = await _read_json(request)
     clean, problem = validate_drawing(payload)
     if problem:
@@ -590,7 +795,7 @@ async def create_drawing(request: Request):
 
 @app.delete("/auth-api/drawings/{drawing_id}")
 def delete_drawing(drawing_id: int, request: Request):
-    user = require_user(request, roles=("member", "admin"))
+    user = require_user(request, perm="can_draw")
     conn = db_conn()
     try:
         with conn.cursor() as cur:
@@ -598,7 +803,7 @@ def delete_drawing(drawing_id: int, request: Request):
             row = cur.fetchone()
             if not row:
                 return err(404, "绘制不存在")
-            if user["role"] != "admin" and row["user_id"] != user["id"]:
+            if not user.get("can_manage") and row["user_id"] != user["id"]:
                 return err(403, "只能删除自己绘制的内容")
             geometry_json = json.dumps(decode_json_col(row.get("geometry")), ensure_ascii=False, separators=(",", ":"))
             cur.execute(
@@ -618,11 +823,11 @@ def delete_drawing(drawing_id: int, request: Request):
 
 @app.get("/auth-api/drawings/logs")
 def drawing_logs(request: Request, limit: int = Query(default=100, ge=1, le=500)):
-    user = require_user(request, roles=("member", "admin"))
+    user = require_user(request, perm="can_draw")
     conn = db_conn()
     try:
         with conn.cursor() as cur:
-            if user["role"] == "admin":
+            if user.get("can_manage"):
                 cur.execute(f"SELECT {LOG_COLUMNS} FROM drawing_logs ORDER BY id DESC LIMIT %s", (limit,))
             else:
                 cur.execute(f"SELECT {LOG_COLUMNS} FROM drawing_logs WHERE user_id = %s ORDER BY id DESC LIMIT %s",
@@ -633,10 +838,10 @@ def drawing_logs(request: Request, limit: int = Query(default=100, ge=1, le=500)
         conn.close()
 
 
-# ---------------------------------------------------------------- admin
+# ---------------------------------------------------------------- account management
 @app.get("/auth-api/admin/users")
 def admin_users(request: Request):
-    require_user(request, roles=("admin",))
+    require_user(request, perm="can_manage")
     conn = db_conn()
     try:
         with conn.cursor() as cur:
@@ -647,28 +852,215 @@ def admin_users(request: Request):
         conn.close()
 
 
-@app.post("/auth-api/admin/set-role")
-def admin_set_role(body: RoleIn, request: Request):
-    admin = require_user(request, roles=("admin",))
+def _can_touch(actor: dict, target: dict, *, demote_or_manage: bool = False) -> Optional[str]:
+    if target.get("is_owner"):
+        return "超级管理员账号受保护，不能通过页面修改"
+    if actor.get("id") == target.get("id"):
+        return "不能通过管理接口修改自己的账号"
+    if not actor.get("is_owner") and (target.get("can_manage") or target.get("role") == "admin"):
+        return "只有超级管理员可以管理管理员/管理权限账号"
+    if not actor.get("is_owner") and demote_or_manage:
+        return "只有超级管理员可以授予或调整管理权限"
+    return None
+
+
+@app.post("/auth-api/admin/create-user")
+def admin_create_user(body: CreateUserIn, request: Request):
+    actor = require_user(request, perm="can_manage")
+    username = body.username.strip()
     role = body.role.strip()
-    if role not in ("guest", "member"):
-        return err(400, "只能设置为游客或成员")
+    if not USERNAME_RE.fullmatch(username):
+        return err(400, "用户名需为 2-20 位中文、字母、数字或下划线")
+    problem = password_problem(body.password)
+    if problem:
+        return err(400, problem)
+    if role not in ROLE_PRESETS:
+        return err(400, "无效角色")
+    preset = ROLE_PRESETS[role]
+    can_view = preset["can_view_coords"] if body.can_view_coords is None else int(bool(body.can_view_coords))
+    can_draw = preset["can_draw"] if body.can_draw is None else int(bool(body.can_draw))
+    can_manage = preset["can_manage"] if body.can_manage is None else int(bool(body.can_manage))
+    if role == "admin":
+        can_view = can_draw = can_manage = 1
+    if not actor.get("is_owner") and (role == "admin" or can_manage):
+        return err(403, "只有超级管理员可以创建管理员账号或授予管理权限")
     conn = db_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {USER_COLUMNS} FROM users WHERE id = %s", (body.user_id,))
-            target = cur.fetchone()
-            if not target:
-                return err(404, "用户不存在")
-            if target["role"] == "admin":
-                return err(400, "不能修改管理员账号")
-            if target["id"] == admin["id"]:
-                return err(400, "不能修改自己的角色")
-            cur.execute("UPDATE users SET role = %s WHERE id = %s", (role, target["id"]))
-            cur.execute(f"SELECT {USER_COLUMNS} FROM users WHERE id = %s", (target["id"],))
-            updated = cur.fetchone()
+            cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+            if cur.fetchone():
+                return err(409, "用户名已存在")
+            cur.execute(
+                "INSERT INTO users(username, password_hash, role, can_view_coords, can_draw, can_manage) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (username, hash_password(body.password), role, can_view, can_draw, can_manage),
+            )
+            uid = cur.lastrowid
+        created = get_user_row(conn, uid)
+        audit(conn, actor, "create_user", created, {"role": role, "can_view_coords": can_view,
+              "can_draw": can_draw, "can_manage": can_manage}, request)
+        conn.commit()
+        return {"ok": True, "user": user_public(created)}
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        return err(500, f"创建失败：{exc}")
+    finally:
+        conn.close()
+
+
+@app.post("/auth-api/admin/update-user")
+def admin_update_user(body: UpdateUserIn, request: Request):
+    actor = require_user(request, perm="can_manage")
+    conn = db_conn()
+    try:
+        target = get_user_row(conn, body.user_id)
+        if not target:
+            return err(404, "用户不存在")
+        role = body.role.strip() if body.role is not None else target["role"]
+        if role not in ROLE_PRESETS:
+            return err(400, "无效角色")
+        preset = ROLE_PRESETS[role]
+        old = {
+            "role": target["role"],
+            "can_view_coords": int(bool(target["can_view_coords"])),
+            "can_draw": int(bool(target["can_draw"])),
+            "can_manage": int(bool(target["can_manage"])),
+            "disabled": int(bool(target["disabled"])),
+        }
+        role_changed = role != target["role"]
+        # preset applies when role is changed; explicit flags override when allowed
+        base = preset if role_changed else old
+        new_view = base["can_view_coords"] if body.can_view_coords is None else int(bool(body.can_view_coords))
+        new_draw = base["can_draw"] if body.can_draw is None else int(bool(body.can_draw))
+        new_manage = base["can_manage"] if body.can_manage is None else int(bool(body.can_manage))
+        if role == "admin":
+            new_view = new_draw = new_manage = 1
+        new_disabled = old["disabled"] if body.disabled is None else int(bool(body.disabled))
+        # guard: only owner may grant admin/manage privileges or modify managers/admins
+        guard = _can_touch(actor, target)
+        if guard:
+            return err(403, guard)
+        if not actor.get("is_owner") and (role == "admin" or new_manage == 1):
+            return err(403, "只有超级管理员可以授予或调整管理权限")
+        if body.password is not None:
+            problem = password_problem(body.password)
+            if problem:
+                return err(400, problem)
+        revoking = (new_view < old["can_view_coords"] or new_draw < old["can_draw"] or new_manage < old["can_manage"]
+                    or (new_disabled and not old["disabled"]))
+        changed = (role != old["role"] or new_view != old["can_view_coords"] or new_draw != old["can_draw"]
+                   or new_manage != old["can_manage"] or new_disabled != old["disabled"] or body.password is not None)
+        if not changed:
+            return {"ok": True, "user": user_public(target)}
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET role = %s, can_view_coords = %s, can_draw = %s, can_manage = %s, disabled = %s WHERE id = %s",
+                (role, new_view, new_draw, new_manage, new_disabled, target["id"]),
+            )
+            if body.password is not None:
+                cur.execute("UPDATE users SET password_hash = %s WHERE id = %s",
+                            (hash_password(body.password), target["id"]))
+        # revoking permissions / disabling / resetting password kills sessions immediately;
+        # pure promotions stay logged in and pick up silently
+        if revoking or body.password is not None or new_disabled:
+            drop_user_sessions(conn, target["id"])
+        updated = get_user_row(conn, target["id"])
+        detail = {
+            "role": role,
+            "can_view_coords": new_view,
+            "can_draw": new_draw,
+            "can_manage": new_manage,
+            "disabled": new_disabled,
+            "password_reset": body.password is not None,
+        }
+        audit(conn, actor, "update_user", updated, detail, request)
         conn.commit()
         return {"ok": True, "user": user_public(updated)}
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        return err(500, f"更新失败：{exc}")
+    finally:
+        conn.close()
+
+
+@app.post("/auth-api/admin/delete-user")
+def admin_delete_user(body: UserIdIn, request: Request):
+    actor = require_user(request, perm="can_manage")
+    conn = db_conn()
+    try:
+        target = get_user_row(conn, body.user_id)
+        if not target:
+            return err(404, "用户不存在")
+        guard = _can_touch(actor, target)
+        if guard:
+            return err(403, guard)
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM users WHERE id = %s", (target["id"],))
+        audit(conn, actor, "delete_user", target, {"username": target["username"], "role": target["role"]}, request)
+        conn.commit()
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        return err(500, f"删除失败：{exc}")
+    finally:
+        conn.close()
+
+
+@app.post("/auth-api/admin/force-logout")
+def admin_force_logout(body: UserIdIn, request: Request):
+    actor = require_user(request, perm="can_manage")
+    conn = db_conn()
+    try:
+        target = get_user_row(conn, body.user_id)
+        if not target:
+            return err(404, "用户不存在")
+        guard = _can_touch(actor, target)
+        if guard:
+            return err(403, guard)
+        drop_user_sessions(conn, target["id"])
+        audit(conn, actor, "force_logout", target, None, request)
+        conn.commit()
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        return err(500, f"操作失败：{exc}")
+    finally:
+        conn.close()
+
+
+@app.get("/auth-api/admin/admin-logs")
+def admin_logs(request: Request, limit: int = Query(default=200, ge=1, le=500)):
+    require_user(request, perm="can_manage")
+    conn = db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {ADMIN_LOG_COLUMNS} FROM admin_logs ORDER BY id DESC LIMIT %s", (limit,))
+            rows = cur.fetchall()
+        return {"ok": True, "logs": [admin_log_public(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/auth-api/admin/settings")
+def admin_settings_get(request: Request):
+    require_user(request, perm="can_manage")
+    conn = db_conn()
+    try:
+        return {"ok": True, "registration_enabled": get_setting(conn, "registration_enabled", "1") == "1"}
+    finally:
+        conn.close()
+
+
+@app.post("/auth-api/admin/settings")
+def admin_settings_set(body: SettingsIn, request: Request):
+    actor = require_user(request, perm="can_manage")
+    conn = db_conn()
+    try:
+        if body.registration_enabled is not None:
+            set_setting(conn, "registration_enabled", "1" if body.registration_enabled else "0")
+            audit(conn, actor, "update_settings", None, {"registration_enabled": body.registration_enabled}, request)
+        conn.commit()
+        return {"ok": True, "registration_enabled": get_setting(conn, "registration_enabled", "1") == "1"}
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         return err(500, str(exc))
@@ -678,8 +1070,12 @@ def admin_set_role(body: RoleIn, request: Request):
 
 def cli_create_admin(username: str, password: str) -> int:
     username = username.strip()
-    if not USERNAME_RE.fullmatch(username) or len(password) < 6:
-        print("invalid username or password", file=sys.stderr)
+    if not USERNAME_RE.fullmatch(username):
+        print("invalid username", file=sys.stderr)
+        return 2
+    problem = password_problem(password)
+    if problem:
+        print(problem, file=sys.stderr)
         return 2
     ensure_schema()
     conn = db_conn()
@@ -688,15 +1084,21 @@ def cli_create_admin(username: str, password: str) -> int:
             cur.execute("SELECT id FROM users WHERE username = %s", (username,))
             row = cur.fetchone()
             if row:
-                cur.execute("UPDATE users SET password_hash = %s, role = 'admin' WHERE id = %s",
-                            (hash_password(password), row["id"]))
+                cur.execute(
+                    "UPDATE users SET password_hash = %s, role = 'admin', can_view_coords = 1, can_draw = 1, "
+                    "can_manage = 1, is_owner = 1, disabled = 0 WHERE id = %s",
+                    (hash_password(password), row["id"]),
+                )
                 action = "updated"
             else:
-                cur.execute("INSERT INTO users(username, password_hash, role) VALUES (%s, %s, 'admin')",
-                            (username, hash_password(password)))
+                cur.execute(
+                    "INSERT INTO users(username, password_hash, role, can_view_coords, can_draw, can_manage, is_owner) "
+                    "VALUES (%s, %s, 'admin', 1, 1, 1, 1)",
+                    (username, hash_password(password)),
+                )
                 action = "created"
         conn.commit()
-        print(f"admin {action}: {username}")
+        print(f"owner/admin {action}: {username}")
         return 0
     finally:
         conn.close()

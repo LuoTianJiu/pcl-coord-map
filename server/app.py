@@ -88,8 +88,8 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT u.id, u.username, u.role FROM sessions s "
-                    "JOIN users u ON u.id = s.user_id "
+                    "SELECT u.id, u.username, u.role, u.can_view_coords, u.can_manage, u.disabled "
+                    "FROM sessions s JOIN users u ON u.id = s.user_id "
                     "WHERE s.token_hash = %s AND s.expires_at > NOW()",
                     (token_hash,),
                 )
@@ -107,7 +107,7 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
 
 def is_member(cookie_header: Optional[str]) -> bool:
     user = session_user(cookie_header)
-    return bool(user and user.get("role") in ("member", "admin"))
+    return bool(user and not user.get("disabled") and user.get("can_view_coords"))
 
 MAX_COORD = 30_000_000
 HISTORY_PER_USER = 2000
@@ -492,7 +492,8 @@ async def post_position(p: PositionIn):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    if not is_member(ws.headers.get("cookie")):
+    cookie = ws.headers.get("cookie")
+    if not is_member(cookie):
         await ws.accept()
         await ws.close(code=4403)
         return
@@ -501,7 +502,13 @@ async def websocket_endpoint(ws: WebSocket):
     try:
         await ws.send_text(json.dumps(store.snapshot(), ensure_ascii=False, separators=(",", ":")))
         while True:
-            await ws.receive_text()
+            try:
+                await asyncio.wait_for(ws.receive_text(), timeout=15)
+            except asyncio.TimeoutError:
+                # periodically re-check permission so revocation cuts off an open stream
+                if not is_member(cookie):
+                    await ws.close(code=4403)
+                    break
     except WebSocketDisconnect:
         pass
     except Exception:

@@ -178,7 +178,7 @@
       .then(function (j) {
         var u = j && j.user;
         window.__simmcRole = u ? u.role : null;
-        return !!(u && (u.role === 'member' || u.role === 'admin'));
+        return !!(u && !u.disabled && u.can_view_coords);
       })
       .catch(function () { return false; });
   }

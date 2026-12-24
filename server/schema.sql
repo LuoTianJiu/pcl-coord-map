@@ -4,6 +4,11 @@ CREATE TABLE IF NOT EXISTS users (
     username VARCHAR(32) NOT NULL,
     password_hash VARCHAR(255) NOT NULL,
     role ENUM('guest', 'member', 'admin') NOT NULL DEFAULT 'guest',
+    can_view_coords TINYINT(1) NOT NULL DEFAULT 0,
+    can_draw TINYINT(1) NOT NULL DEFAULT 0,
+    can_manage TINYINT(1) NOT NULL DEFAULT 0,
+    is_owner TINYINT(1) NOT NULL DEFAULT 0,
+    disabled TINYINT(1) NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     last_login_at DATETIME DEFAULT NULL,
@@ -50,4 +55,23 @@ CREATE TABLE IF NOT EXISTS drawing_logs (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     KEY idx_logs_time (created_at),
     KEY idx_logs_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS admin_logs (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    actor_id INT UNSIGNED DEFAULT NULL,
+    actor_username VARCHAR(32) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    target_user_id INT UNSIGNED DEFAULT NULL,
+    target_username VARCHAR(32) DEFAULT NULL,
+    detail VARCHAR(512) DEFAULT NULL,
+    ip VARCHAR(64) DEFAULT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_admin_logs_time (created_at),
+    KEY idx_admin_logs_actor (actor_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS settings (
+    k VARCHAR(64) PRIMARY KEY,
+    v VARCHAR(255) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

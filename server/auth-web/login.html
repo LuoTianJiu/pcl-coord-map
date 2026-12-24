@@ -218,7 +218,7 @@
           <div class="field">
             <label for="reg-pass">密码</label>
             <div class="input-wrap">
-              <input type="password" id="reg-pass" name="password" placeholder="至少 6 位" maxlength="72" autocomplete="new-password" required>
+              <input type="password" id="reg-pass" name="password" placeholder="8-72 位，包含字母和数字" maxlength="72" autocomplete="new-password" required>
               <button type="button" class="eye" data-target="reg-pass">显示</button>
             </div>
           </div>
@@ -312,10 +312,15 @@
     currentUser = user;
     show('logged');
     $('logged-name').textContent = user.username;
-    $('logged-role').textContent = ROLE_LABEL[user.role] || user.role;
+    var roleText = user.is_owner ? '超级管理员' : (ROLE_LABEL[user.role] || user.role);
+    $('logged-role').textContent = roleText;
     $('logged-role').className = 'role-tag role-' + user.role;
     $('logged-avatar').textContent = user.username.slice(0, 1).toUpperCase();
-    $('logged-meta').textContent = '角色：' + (ROLE_LABEL[user.role] || user.role);
+    var perms = [];
+    if (user.can_view_coords) perms.push('坐标');
+    if (user.can_draw) perms.push('战略板');
+    if (user.can_manage) perms.push('账号管理');
+    $('logged-meta').textContent = '角色：' + roleText + ' · 权限：' + (perms.length ? perms.join('/') : '无');
   }
 
   function afterAuth(data) {
@@ -356,7 +361,7 @@
     if (!/^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$/.test(username)) {
       msg('register-msg', '用户名需为 2-20 位中文、字母、数字或下划线'); return;
     }
-    if (password.length < 6) { msg('register-msg', '密码至少 6 位'); return; }
+    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) { msg('register-msg', '密码需为 8-72 位且同时包含字母和数字'); return; }
     if (password !== password2) { msg('register-msg', '两次输入的密码不一致'); return; }
     setLoading(btn, true, '注 册');
     api('/auth-api/register', 'POST', { username: username, password: password }).then(function (data) {

@@ -93,6 +93,23 @@
     '.leaflet-container.sb-cursor-crosshair{cursor:crosshair!important}',
     '.sb-log-action-create{color:#8ee0ab}',
     '.sb-log-action-delete{color:#ff9a93}',
+    '.sb-admin-note{font-size:11.5px;color:#a8b8c8;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:7px 9px;margin-bottom:9px;line-height:1.55}',
+    '.sb-form{padding:2px 0}',
+    '.sb-form strong{display:block;margin-bottom:8px}',
+    '.sb-edit-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}',
+    '.sb-form-row{margin-bottom:8px}',
+    '.sb-form-row label{display:block;font-size:11px;color:#9aa7b7;margin-bottom:4px}',
+    '.sb-form input[type=text],.sb-form input[type=password],.sb-form select{width:100%;height:32px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:7px;color:#e8edf3;padding:0 8px;font:inherit;font-size:12px}',
+    '.sb-form label.sb-check{display:flex;align-items:center;gap:7px;margin:8px 0;font-size:12px;color:#dce5ee;cursor:pointer}',
+    '.sb-row-btns{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}',
+    '.sb-btn{padding:6px 11px;border-radius:7px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.06);color:#e8edf3;font:inherit;font-size:12px;cursor:pointer}',
+    '.sb-btn.primary{background:#d9b36c;border-color:#d9b36c;color:#24180a;font-weight:700}',
+    '.sb-btn.danger{color:#ff9a93;border-color:rgba(255,123,114,.4)}',
+    '.sb-btn:disabled{opacity:.45;cursor:not-allowed}',
+    '.sb-badge-on{color:#8ee0ab}',
+    '.sb-badge-off{color:#8f9bab}',
+    '.sb-owner-tag{color:#f0cf95;font-size:10.5px}',
+    '.sb-muted-tag{color:#8f9bab;font-size:10.5px}',
     '@media (max-width:720px){.sb-chip{top:8px;right:8px;padding:5px 7px;gap:6px}.sb-chip .sb-user{max-width:86px}.sb-panel{top:46px;right:8px;width:238px}.sb-body{max-height:calc(100vh - 190px)}}'
   ].join('\n');
 
@@ -152,7 +169,11 @@
   }
 
   function isMember() {
-    return !!(me && (me.role === 'member' || me.role === 'admin'));
+    return !!(me && me.can_draw && !me.disabled);
+  }
+
+  function isManager() {
+    return !!(me && me.can_manage && !me.disabled);
   }
 
   // ------------------------------------------------------------- preview / drawing
@@ -270,7 +291,7 @@
       meta.appendChild(el('div', 'sb-title', d.username + ' · ' + (KIND_LABEL[d.kind] || d.kind)));
       meta.appendChild(el('div', 'sb-sub', fmtTime(d.created_ms)));
       item.appendChild(meta);
-      if (canSeeDelete && (me.role === 'admin' || d.user_id === me.id)) {
+      if (canSeeDelete && (me.can_manage || d.user_id === me.id)) {
         var del = el('button', 'sb-del', '删除');
         del.type = 'button';
         del.addEventListener('click', function (ev) {
@@ -502,10 +523,12 @@
     var chip = el('div', 'sb-chip');
     chip.id = 'sb-chip';
     chip.appendChild(el('span', 'sb-user', me.username));
-    if (me.role !== 'guest') {
+    if (me.is_owner) {
+      chip.appendChild(el('span', 'sb-role', '超级管理员'));
+    } else if (me.role !== 'guest') {
       chip.appendChild(el('span', 'sb-role', ROLE_LABEL[me.role] || me.role));
     }
-    if (me.role === 'admin') {
+    if (isManager()) {
       var adminBtn = el('button', 'sb-admin-btn', '管理');
       adminBtn.type = 'button';
       adminBtn.addEventListener('click', openModal);
@@ -644,22 +667,22 @@
   }
 
   // ------------------------------------------------------------- admin modal
+  var ROLE_PRESETS_JS = {
+    guest: { can_view_coords: false, can_draw: false, can_manage: false },
+    member: { can_view_coords: true, can_draw: true, can_manage: false },
+    admin: { can_view_coords: true, can_draw: true, can_manage: true }
+  };
+
+  function canManageUser(target) {
+    if (!me || !me.can_manage || !target) return false;
+    if (target.is_owner) return false;
+    if (target.id === me.id) return false;
+    if (!me.is_owner && (target.can_manage || target.role === 'admin')) return false;
+    return true;
+  }
+
   function closeModal() {
     if (els.modal) els.modal.classList.remove('show');
-  }
-
-  function openModal() {
-    if (!els.modal) buildModal();
-    els.modal.classList.add('show');
-    switchModalTab('users');
-  }
-
-  function switchModalTab(tab) {
-    if (!els.modal) return;
-    Array.prototype.forEach.call(els.modal.querySelectorAll('[data-mtab]'), function (b) {
-      b.classList.toggle('active', b.getAttribute('data-mtab') === tab);
-    });
-    if (tab === 'users') loadAdminUsers(); else loadAdminLogs();
   }
 
   function buildModal() {
@@ -667,23 +690,23 @@
     modal.id = 'sb-modal';
     var dialog = el('div', 'sb-dialog');
     var head = el('div', 'sb-dialog-head');
-    head.appendChild(el('span', null, '管理面板'));
-    var close = el('button', null, '关闭');
+    head.appendChild(el('span', null, '账号管理'));
+    var close = el('button', 'sb-btn', '关闭');
     close.type = 'button';
     close.addEventListener('click', closeModal);
     head.appendChild(close);
     dialog.appendChild(head);
     var body = el('div', 'sb-dialog-body');
     var tabs = el('div', 'sb-modal-tabs');
-    [['users', '用户管理'], ['logs', '绘制记录']].forEach(function (pair) {
+    [['users', '用户管理'], ['create', '创建账号'], ['drawlogs', '绘制记录'], ['adminlogs', '管理日志'], ['settings', '设置']].forEach(function (pair) {
       var b = el('button', null, pair[1]);
       b.type = 'button';
       b.setAttribute('data-mtab', pair[0]);
-      b.addEventListener('click', function () { switchModalTab(pair[0]); });
+      b.addEventListener('click', function () { switchAdminTab(pair[0]); });
       tabs.appendChild(b);
     });
     body.appendChild(tabs);
-    var content = el('div');
+    var content = el('div', 'sb-modal-content');
     body.appendChild(content);
     dialog.appendChild(body);
     modal.appendChild(dialog);
@@ -691,47 +714,68 @@
     document.body.appendChild(modal);
     els.modal = modal;
     els.modalContent = content;
+    els.modalTabs = tabs;
   }
 
-  function loadAdminUsers() {
-    if (!els.modalContent) return;
+  function openModal() {
+    if (!isManager()) return;
+    if (!els.modal) buildModal();
+    els.modal.classList.add('show');
+    switchAdminTab('users');
+  }
+
+  function switchAdminTab(tab) {
+    if (!els.modal) return;
+    Array.prototype.forEach.call(els.modalTabs.querySelectorAll('[data-mtab]'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-mtab') === tab);
+    });
+    if (tab === 'users') renderUsersTab();
+    else if (tab === 'create') renderCreateTab();
+    else if (tab === 'drawlogs') renderDrawLogsTab();
+    else if (tab === 'adminlogs') renderAdminLogsTab();
+    else renderSettingsTab();
+  }
+
+  function adminFail(res) {
+    els.modalContent.textContent = (res && res.error) || '加载失败';
+  }
+
+  function renderUsersTab() {
     els.modalContent.textContent = '加载中…';
     api('/auth-api/admin/users').then(function (data) {
-      if (!data.ok) { els.modalContent.textContent = data.error || '加载失败'; return; }
+      if (!data.ok) { adminFail(data); return; }
       els.modalContent.textContent = '';
+      els.modalContent.appendChild(el('div', 'sb-admin-note', '超级管理员账号受保护；只有超级管理员可以授予管理权限或调整管理员账号。修改权限/禁用/重置密码后该用户需重新登录。'));
       var table = el('table', 'sb-table');
       var thead = document.createElement('thead');
       var hr = document.createElement('tr');
-      ['ID', '用户名', '角色', '注册时间', '操作'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
+      ['ID', '用户名', '角色', '坐标', '绘制', '管理', '状态', '注册时间', '操作'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
       thead.appendChild(hr);
       table.appendChild(thead);
       var tbody = document.createElement('tbody');
       (data.users || []).forEach(function (u) {
         var tr = document.createElement('tr');
         tr.appendChild(el('td', null, String(u.id)));
-        tr.appendChild(el('td', null, u.username));
-        var roleTd = el('td');
-        roleTd.appendChild(el('span', 'sb-role-badge', ROLE_LABEL[u.role] || u.role));
-        tr.appendChild(roleTd);
+        var nameTd = el('td', null, u.username);
+        if (u.is_owner) nameTd.appendChild(el('span', 'sb-owner-tag', ' 超管'));
+        if (u.id === me.id) nameTd.appendChild(el('span', 'sb-muted-tag', ' 本人'));
+        tr.appendChild(nameTd);
+        tr.appendChild(el('td', null, u.is_owner ? '超级管理员' : (ROLE_LABEL[u.role] || u.role)));
+        tr.appendChild(el('td', u.can_view_coords ? 'sb-badge-on' : 'sb-badge-off', u.can_view_coords ? '✓' : '—'));
+        tr.appendChild(el('td', u.can_draw ? 'sb-badge-on' : 'sb-badge-off', u.can_draw ? '✓' : '—'));
+        tr.appendChild(el('td', u.can_manage ? 'sb-badge-on' : 'sb-badge-off', u.can_manage ? '✓' : '—'));
+        tr.appendChild(el('td', u.disabled ? 'sb-badge-off' : 'sb-badge-on', u.disabled ? '已禁用' : '正常'));
         tr.appendChild(el('td', 'sb-muted', fmtTime(u.created_ms)));
-        var opTd = el('td');
-        if (u.role === 'admin') {
-          opTd.appendChild(el('span', 'sb-muted', '—'));
+        var op = el('td');
+        if (canManageUser(u)) {
+          var edit = el('button', null, '编辑');
+          edit.type = 'button';
+          edit.addEventListener('click', function () { renderUserEdit(u); });
+          op.appendChild(edit);
         } else {
-          var targetRole = u.role === 'member' ? 'guest' : 'member';
-          var btn = el('button', null, u.role === 'member' ? '降为游客' : '提权为成员');
-          btn.type = 'button';
-          btn.addEventListener('click', function () {
-            btn.disabled = true;
-            api('/auth-api/admin/set-role', 'POST', { user_id: u.id, role: targetRole }).then(function (res) {
-              if (!res.ok) { toast(res.error || '操作失败'); loadAdminUsers(); return; }
-              toast('已更新 ' + u.username + ' 为' + (ROLE_LABEL[targetRole]));
-              loadAdminUsers();
-            }).catch(function () { toast('网络错误'); loadAdminUsers(); });
-          });
-          opTd.appendChild(btn);
+          op.appendChild(el('span', 'sb-muted', '—'));
         }
-        tr.appendChild(opTd);
+        tr.appendChild(op);
         tbody.appendChild(tr);
       });
       table.appendChild(tbody);
@@ -739,11 +783,177 @@
     }).catch(function () { els.modalContent.textContent = '网络错误'; });
   }
 
-  function loadAdminLogs() {
-    if (!els.modalContent) return;
+  function renderUserEdit(u) {
+    els.modalContent.textContent = '';
+    var box = el('div', 'sb-form');
+    var head = el('div', 'sb-edit-head');
+    var back = el('button', 'sb-btn', '← 返回列表');
+    back.type = 'button';
+    back.addEventListener('click', renderUsersTab);
+    head.appendChild(back);
+    head.appendChild(el('strong', null, '编辑账号：' + u.username));
+    box.appendChild(head);
+
+    var roleRow = el('div', 'sb-form-row');
+    roleRow.appendChild(el('label', null, '角色（更改角色会套用默认权限）'));
+    var roleSel = document.createElement('select');
+    roleSel.id = 'sb-edit-role';
+    var roles = me.is_owner ? ['guest', 'member', 'admin'] : ['guest', 'member'];
+    roles.forEach(function (r) {
+      var o = document.createElement('option');
+      o.value = r;
+      o.textContent = ROLE_LABEL[r] || r;
+      if (r === u.role) o.selected = true;
+      roleSel.appendChild(o);
+    });
+    roleRow.appendChild(roleSel);
+    box.appendChild(roleRow);
+
+    function addCheck(id, label, checked, disabled) {
+      var lab = el('label', 'sb-check');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.id = id; cb.checked = !!checked; cb.disabled = !!disabled;
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(label));
+      box.appendChild(lab);
+      return cb;
+    }
+    var manageDisabled = !me.is_owner;
+    var cbView = addCheck('sb-edit-view', '查看实时坐标（玩家点 / 玩家列表）', u.can_view_coords, false);
+    var cbDraw = addCheck('sb-edit-draw', '查看战略板并绘制（箭头/路线/自由/表情）', u.can_draw, false);
+    var cbManage = addCheck('sb-edit-manage', '账号管理权限' + (manageDisabled ? '（仅超级管理员可授予）' : ''), u.can_manage, manageDisabled);
+    roleSel.addEventListener('change', function () {
+      var p = ROLE_PRESETS_JS[roleSel.value] || ROLE_PRESETS_JS.guest;
+      cbView.checked = p.can_view_coords;
+      cbDraw.checked = p.can_draw;
+      cbManage.checked = manageDisabled ? false : p.can_manage;
+    });
+    var cbDisabled = addCheck('sb-edit-disabled', '禁用账号（禁用后立即强制下线，无法登录）', u.disabled, false);
+
+    var pwRow = el('div', 'sb-form-row');
+    pwRow.appendChild(el('label', null, '重置密码（留空不修改；8-72 位且包含字母和数字）'));
+    var pw = document.createElement('input');
+    pw.type = 'password'; pw.id = 'sb-edit-password'; pw.maxLength = 72; pw.autocomplete = 'new-password';
+    pwRow.appendChild(pw);
+    box.appendChild(pwRow);
+
+    var btns = el('div', 'sb-row-btns');
+    var save = el('button', 'sb-btn primary', '保存修改');
+    save.type = 'button';
+    save.addEventListener('click', function () {
+      var body = {
+        user_id: u.id, role: roleSel.value,
+        can_view_coords: cbView.checked, can_draw: cbDraw.checked, can_manage: cbManage.checked,
+        disabled: cbDisabled.checked
+      };
+      if (pw.value) body.password = pw.value;
+      save.disabled = true;
+      api('/auth-api/admin/update-user', 'POST', body).then(function (res) {
+        save.disabled = false;
+        if (!res.ok) { toast(res.error || '保存失败'); return; }
+        toast('已更新 ' + u.username);
+        renderUsersTab();
+      }).catch(function () { save.disabled = false; toast('网络错误'); });
+    });
+    var logoutBtn = el('button', 'sb-btn', '强制下线');
+    logoutBtn.type = 'button';
+    logoutBtn.addEventListener('click', function () {
+      if (!window.confirm('强制下线 ' + u.username + ' 的所有登录会话？')) return;
+      api('/auth-api/admin/force-logout', 'POST', { user_id: u.id }).then(function (res) {
+        if (!res.ok) { toast(res.error || '操作失败'); return; }
+        toast('已强制下线');
+        renderUsersTab();
+      }).catch(function () { toast('网络错误'); });
+    });
+    var delBtn = el('button', 'sb-btn danger', '删除账号');
+    delBtn.type = 'button';
+    delBtn.addEventListener('click', function () {
+      if (!window.confirm('确定永久删除账号 ' + u.username + ' ？该操作不可恢复。')) return;
+      api('/auth-api/admin/delete-user', 'POST', { user_id: u.id }).then(function (res) {
+        if (!res.ok) { toast(res.error || '删除失败'); return; }
+        toast('已删除 ' + u.username);
+        renderUsersTab();
+      }).catch(function () { toast('网络错误'); });
+    });
+    btns.appendChild(save);
+    btns.appendChild(logoutBtn);
+    btns.appendChild(delBtn);
+    box.appendChild(btns);
+    els.modalContent.appendChild(box);
+  }
+
+  function renderCreateTab() {
+    els.modalContent.textContent = '';
+    var box = el('div', 'sb-form');
+    box.appendChild(el('strong', null, '创建新账号'));
+    var urow = el('div', 'sb-form-row');
+    urow.appendChild(el('label', null, '用户名（2-20 位中文、字母、数字或下划线）'));
+    var uname = document.createElement('input');
+    uname.type = 'text'; uname.id = 'sb-new-username'; uname.maxLength = 20;
+    urow.appendChild(uname);
+    box.appendChild(urow);
+    var prow = el('div', 'sb-form-row');
+    prow.appendChild(el('label', null, '初始密码（8-72 位且包含字母和数字）'));
+    var pass = document.createElement('input');
+    pass.type = 'password'; pass.id = 'sb-new-password'; pass.maxLength = 72; pass.autocomplete = 'new-password';
+    prow.appendChild(pass);
+    box.appendChild(prow);
+    var rrow = el('div', 'sb-form-row');
+    rrow.appendChild(el('label', null, '角色'));
+    var roleSel = document.createElement('select');
+    roleSel.id = 'sb-new-role';
+    var roles = me.is_owner ? ['guest', 'member', 'admin'] : ['guest', 'member'];
+    roles.forEach(function (r) {
+      var o = document.createElement('option');
+      o.value = r; o.textContent = ROLE_LABEL[r] || r;
+      roleSel.appendChild(o);
+    });
+    rrow.appendChild(roleSel);
+    box.appendChild(rrow);
+    function addNewCheck(id, label, disabled) {
+      var lab = el('label', 'sb-check');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.id = id; cb.disabled = !!disabled;
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(label));
+      box.appendChild(lab);
+      return cb;
+    }
+    var manageDisabled = !me.is_owner;
+    var cbView = addNewCheck('sb-new-view', '查看实时坐标（玩家点 / 玩家列表）', false);
+    var cbDraw = addNewCheck('sb-new-draw', '查看战略板并绘制', false);
+    var cbManage = addNewCheck('sb-new-manage', '账号管理权限' + (manageDisabled ? '（仅超级管理员可授予）' : ''), manageDisabled);
+    roleSel.addEventListener('change', function () {
+      var p = ROLE_PRESETS_JS[roleSel.value] || ROLE_PRESETS_JS.guest;
+      cbView.checked = p.can_view_coords;
+      cbDraw.checked = p.can_draw;
+      cbManage.checked = manageDisabled ? false : p.can_manage;
+    });
+    var btn = el('button', 'sb-btn primary', '创建账号');
+    btn.type = 'button';
+    btn.addEventListener('click', function () {
+      var body = {
+        username: uname.value.trim(), password: pass.value, role: roleSel.value,
+        can_view_coords: cbView.checked, can_draw: cbDraw.checked, can_manage: cbManage.checked
+      };
+      btn.disabled = true;
+      api('/auth-api/admin/create-user', 'POST', body).then(function (res) {
+        btn.disabled = false;
+        if (!res.ok) { toast(res.error || '创建失败'); return; }
+        toast('已创建 ' + res.user.username);
+        renderUsersTab();
+      }).catch(function () { btn.disabled = false; toast('网络错误'); });
+    });
+    var row = el('div', 'sb-row-btns');
+    row.appendChild(btn);
+    box.appendChild(row);
+    els.modalContent.appendChild(box);
+  }
+
+  function renderDrawLogsTab() {
     els.modalContent.textContent = '加载中…';
     api('/auth-api/drawings/logs?limit=150').then(function (data) {
-      if (!data.ok) { els.modalContent.textContent = data.error || '加载失败'; return; }
+      if (!data.ok) { adminFail(data); return; }
       els.modalContent.textContent = '';
       var table = el('table', 'sb-table');
       var thead = document.createElement('thead');
@@ -756,9 +966,9 @@
         var tr = document.createElement('tr');
         tr.appendChild(el('td', 'sb-muted', fmtTime(log.created_ms)));
         tr.appendChild(el('td', null, log.username));
-        var actionTd = el('td');
-        actionTd.appendChild(el('span', log.action === 'create' ? 'sb-log-action-create' : 'sb-log-action-delete', log.action === 'create' ? '创建' : '删除'));
-        tr.appendChild(actionTd);
+        var a = el('td');
+        a.appendChild(el('span', log.action === 'create' ? 'sb-log-action-create' : 'sb-log-action-delete', log.action === 'create' ? '创建' : '删除'));
+        tr.appendChild(a);
         tr.appendChild(el('td', null, KIND_LABEL[log.kind] || log.kind));
         var summary = log.kind === 'emoji'
           ? ((log.geometry && log.geometry.point) ? String(log.geometry.emoji || '') + ' @ ' + log.geometry.point.map(function (v) { return Number(v).toFixed(2); }).join(', ') : '')
@@ -769,6 +979,69 @@
       table.appendChild(tbody);
       els.modalContent.appendChild(table);
       if (!(data.logs || []).length) els.modalContent.appendChild(el('div', 'sb-empty', '暂无记录'));
+    }).catch(function () { els.modalContent.textContent = '网络错误'; });
+  }
+
+  function renderAdminLogsTab() {
+    els.modalContent.textContent = '加载中…';
+    api('/auth-api/admin/admin-logs?limit=200').then(function (data) {
+      if (!data.ok) { adminFail(data); return; }
+      els.modalContent.textContent = '';
+      var table = el('table', 'sb-table');
+      var thead = document.createElement('thead');
+      var hr = document.createElement('tr');
+      ['时间', '操作者', '动作', '目标', '详情'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      var tbody = document.createElement('tbody');
+      (data.logs || []).forEach(function (log) {
+        var tr = document.createElement('tr');
+        tr.appendChild(el('td', 'sb-muted', fmtTime(log.created_ms)));
+        tr.appendChild(el('td', null, log.actor_username));
+        tr.appendChild(el('td', null, log.action));
+        tr.appendChild(el('td', null, log.target_username || '—'));
+        var detail = '';
+        if (log.detail) {
+          try {
+            var d = JSON.parse(log.detail);
+            detail = Object.keys(d).map(function (k) { return k + '=' + d[k]; }).join(', ');
+          } catch (e) { detail = log.detail; }
+        }
+        tr.appendChild(el('td', 'sb-muted', detail.slice(0, 140)));
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      els.modalContent.appendChild(table);
+      if (!(data.logs || []).length) els.modalContent.appendChild(el('div', 'sb-empty', '暂无管理日志'));
+    }).catch(function () { els.modalContent.textContent = '网络错误'; });
+  }
+
+  function renderSettingsTab() {
+    els.modalContent.textContent = '加载中…';
+    api('/auth-api/admin/settings').then(function (data) {
+      if (!data.ok) { adminFail(data); return; }
+      els.modalContent.textContent = '';
+      var box = el('div', 'sb-form');
+      var lab = el('label', 'sb-check');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.id = 'sb-set-reg'; cb.checked = !!data.registration_enabled;
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode('允许新用户自助注册（关闭后只能由管理员创建账号）'));
+      box.appendChild(lab);
+      var btn = el('button', 'sb-btn primary', '保存设置');
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        api('/auth-api/admin/settings', 'POST', { registration_enabled: cb.checked }).then(function (res) {
+          btn.disabled = false;
+          if (!res.ok) { toast(res.error || '保存失败'); return; }
+          toast('设置已保存');
+        }).catch(function () { btn.disabled = false; toast('网络错误'); });
+      });
+      var row = el('div', 'sb-row-btns');
+      row.appendChild(btn);
+      box.appendChild(row);
+      els.modalContent.appendChild(box);
     }).catch(function () { els.modalContent.textContent = '网络错误'; });
   }
 
@@ -785,7 +1058,7 @@
     document.body.appendChild(toastEl);
     els.toast = toastEl;
 
-    if (me.role === 'guest') {
+    if (!me.can_view_coords) {
       var st = document.createElement('style');
       st.id = 'simmc-board-guest-style';
       st.textContent = '#tab-players{display:none !important;}';
@@ -816,7 +1089,7 @@
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (data) {
             var u = data && data.user;
-            if (u && u.role !== me.role && (u.role === 'member' || u.role === 'admin')) {
+            if (u && (!!u.can_draw !== !!me.can_draw || !!u.can_view_coords !== !!me.can_view_coords)) {
               location.reload();
             }
           }).catch(function () {});
