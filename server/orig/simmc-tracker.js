@@ -159,10 +159,29 @@
       handleMessage(msg);
     };
     ws.onclose = function (ev) {
-      if (ev && ev.code === 4403) return; // not a member: no player coordinates
+      if (ev && ev.code === 4403) {
+        // role check may have raced a fresh promotion; re-check quietly then retry
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(function () {
+          checkAllowed().then(function (ok) { if (ok) connect(); });
+        }, 2500);
+        return;
+      }
       scheduleReconnect();
     };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
+  }
+
+  function checkAllowed() {
+    return fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        var u = j && j.user;
+        window.__simmcRole = u ? u.role : null;
+        var approved = !!(u && (u.role === 'admin' || u.qq_status === 'approved'));
+        return !!(approved && (u.role === 'member' || u.role === 'admin'));
+      })
+      .catch(function () { return false; });
   }
 
   function start(allowPlayers) {
@@ -183,14 +202,7 @@
         if (s && s.zoom && typeof s.zoom.max === 'number') SCALE = Math.pow(2, s.zoom.max);
       })
       .catch(function () {});
-    var meReady = fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (j) {
-        var u = j && j.user;
-        window.__simmcRole = u ? u.role : null;
-        return !!(u && u.qq && (u.role === 'member' || u.role === 'admin'));
-      })
-      .catch(function () { return false; });
+    var meReady = checkAllowed();
     Promise.all([scaleReady, meReady]).then(function (res) { start(res[1]); });
   }
 

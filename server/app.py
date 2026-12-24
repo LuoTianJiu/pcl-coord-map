@@ -88,7 +88,7 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT u.id, u.username, u.qq, u.role FROM sessions s "
+                    "SELECT u.id, u.username, u.qq, u.qq_status, u.role FROM sessions s "
                     "JOIN users u ON u.id = s.user_id "
                     "WHERE s.token_hash = %s AND s.expires_at > NOW()",
                     (token_hash,),
@@ -101,13 +101,17 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
         return None
     if len(_member_cache) > 512:
         _member_cache.clear()
-    _member_cache[token_hash] = (now + 5.0, user)
+    _member_cache[token_hash] = (now + 2.0, user)
     return user
 
 
 def is_member(cookie_header: Optional[str]) -> bool:
     user = session_user(cookie_header)
-    return bool(user and user.get("qq") and user.get("role") in ("member", "admin"))
+    if not user or user.get("role") not in ("member", "admin"):
+        return False
+    if user.get("role") == "admin":
+        return True
+    return bool(user.get("qq")) and user.get("qq_status") == "approved"
 
 MAX_COORD = 30_000_000
 HISTORY_PER_USER = 2000

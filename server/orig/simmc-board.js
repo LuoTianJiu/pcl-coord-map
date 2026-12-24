@@ -297,6 +297,7 @@
   }
 
   function fetchDrawings(force) {
+    if (!isMember()) return Promise.resolve();
     return api('/auth-api/drawings').then(function (data) {
       if (!data.ok) return;
       var next = data.drawings || [];
@@ -501,7 +502,9 @@
     var chip = el('div', 'sb-chip');
     chip.id = 'sb-chip';
     chip.appendChild(el('span', 'sb-user', me.username));
-    chip.appendChild(el('span', 'sb-role', ROLE_LABEL[me.role] || me.role));
+    if (me.role !== 'guest') {
+      chip.appendChild(el('span', 'sb-role', ROLE_LABEL[me.role] || me.role));
+    }
     if (me.role === 'admin') {
       var adminBtn = el('button', 'sb-admin-btn', '管理');
       adminBtn.type = 'button';
@@ -533,10 +536,7 @@
     var body = el('div', 'sb-body');
     panel.appendChild(body);
 
-    if (!isMember()) {
-      var note = el('div', 'sb-note', '游客模式：可查看地图与战略板内容。管理员将你提升为成员后，可查看实时玩家坐标并在地图上绘制箭头、路线、自由轨迹和表情。');
-      body.appendChild(note);
-    } else {
+    if (isMember()) {
       var tools = el('div', 'sb-tools');
       [['arrow', '箭头'], ['line', '路线'], ['freehand', '自由'], ['emoji', '表情']].forEach(function (pair) {
         var btn = el('button', null, pair[1]);
@@ -702,7 +702,7 @@
       var table = el('table', 'sb-table');
       var thead = document.createElement('thead');
       var hr = document.createElement('tr');
-      ['ID', '用户名', 'QQ', '角色', '注册时间', '操作'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
+      ['ID', '用户名', 'QQ', 'QQ 授权', '角色', '注册时间', '操作'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
       thead.appendChild(hr);
       table.appendChild(thead);
       var tbody = document.createElement('tbody');
@@ -710,7 +710,9 @@
         var tr = document.createElement('tr');
         tr.appendChild(el('td', null, String(u.id)));
         tr.appendChild(el('td', null, u.username));
-        tr.appendChild(el('td', null, u.qq || '—'));
+        tr.appendChild(el('td', null, u.qq_nickname || '—'));
+        var qqState = u.role === 'admin' ? '管理员' : (u.qq_status === 'approved' ? '已认证' : '未认证');
+        tr.appendChild(el('td', 'sb-muted', qqState));
         var roleTd = el('td');
         roleTd.appendChild(el('span', 'sb-role-badge', ROLE_LABEL[u.role] || u.role));
         tr.appendChild(roleTd);
@@ -794,21 +796,35 @@
     }
 
     buildChip();
-    buildPanel();
 
-    map.on('click', onMapClick);
-    map.on('dblclick', onMapDblClick);
-    map.on('mousemove', onMapMouseMove);
+    if (isMember()) {
+      buildPanel();
+      map.on('click', onMapClick);
+      map.on('dblclick', onMapDblClick);
+      map.on('mousemove', onMapMouseMove);
 
-    var container = map.getContainer();
-    container.addEventListener('pointerdown', freehandDown, true);
-    container.addEventListener('pointermove', freehandMove, true);
-    container.addEventListener('pointerup', freehandUp, true);
-    container.addEventListener('pointercancel', freehandUp, true);
-    window.addEventListener('keydown', onKeyDown);
+      var container = map.getContainer();
+      container.addEventListener('pointerdown', freehandDown, true);
+      container.addEventListener('pointermove', freehandMove, true);
+      container.addEventListener('pointerup', freehandUp, true);
+      container.addEventListener('pointercancel', freehandUp, true);
+      window.addEventListener('keydown', onKeyDown);
 
-    fetchDrawings(true);
-    pollTimer = setInterval(function () { fetchDrawings(false); }, 4000);
+      fetchDrawings(true);
+      pollTimer = setInterval(function () { fetchDrawings(false); }, 4000);
+    } else {
+      // guest: stay quiet, no strategic board UI/content; silently pick up a promotion after reload
+      pollTimer = setInterval(function () {
+        fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            var u = data && data.user;
+            if (u && u.role !== me.role && (u.role === 'member' || u.role === 'admin')) {
+              location.reload();
+            }
+          }).catch(function () {});
+      }, 12000);
+    }
 
     window.__simmcBoard = {
       get me() { return me; },
@@ -835,7 +851,8 @@
           return;
         }
         me = data.user;
-        if (!me.qq) {
+        var approved = !!(me.role === 'admin' || me.qq_status === 'approved');
+        if (!approved) {
           location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search));
           return;
         }

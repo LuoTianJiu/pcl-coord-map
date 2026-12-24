@@ -8,7 +8,7 @@
 - 后端：FastAPI + WebSocket + SQLite；网页用 Leaflet（`CRS.Simple`，与 squaremap 相同的坐标换算）
 - **网页地图已完整复刻原站**（`http://texture.simpfun.cn:44565/` 的前端与全部数据镜像到本机）：搜索、图层与图例、国家/城市/领地详情、战区着色渲染、历史快照回溯、战场回放、地形资源等原站功能全部可用；我们的玩家追踪点叠加在地图上（只显示名称，点击显示坐标），玩家列表同步为追踪玩家
 - 保留原自研精简页在 `/tracker`（玩家点 + 图层勾选 + 手机端底部抽屉），作为备用视图
-- **登录系统 + 角色权限 + 战略板**：注册并绑定 QQ 后为游客；管理员可提权为成员；成员可查看实时坐标并在网页地图上绘制箭头/路线/自由轨迹/表情（可选颜色与线宽），每次绘制/删除都写入 MySQL 记录
+- **登录系统 + 角色权限 + 战略板**：注册后通过 QQ 官方授权（QQ 互联 OAuth）验证 QQ 身份成为游客；游客安静看地图（无战略板/无坐标、无提示）；管理员提权为成员后可查看实时坐标并绘制战略板（箭头/路线/自由轨迹/表情，可选颜色与线宽），每次绘制/删除都写入 MySQL 记录
 
 ## 端口
 
@@ -18,25 +18,41 @@
 
 ## 登录系统与权限 / 战略板
 
-- **入口**：`/login`；未登录（或已登录但未绑定 QQ）访问 `/` 会被 nginx `auth_request` 302 重定向到 `/login?next=%2F`
-- **流程**：注册（用户名 + 密码）→ 自动登录 → 绑定 QQ（5-12 位数字，唯一）→ 角色为 **游客** → 管理员在页面右上角「管理」面板「提权为成员」→ 变为 **成员**
+- **入口**：`/login`；未登录（或未通过 QQ 官方授权验证）访问 `/` 会被 nginx `auth_request` 302 重定向到 `/login?next=%2F`
+- **流程**：注册（用户名 + 密码）→ 自动登录 → **QQ 官方授权验证（QQ 互联 OAuth 2.0）** → 角色为 **游客** → 管理员在页面右上角「管理」面板「提权为成员」→ 变为 **成员**；管理员账号（`admin`）免 QQ 验证
+- **QQ 绑定（QQ 互联 OAuth）**：
+  - 不再手动输入 QQ 号；登录后点击「使用 QQ 授权验证身份」跳转 `https://graph.qq.com/oauth2.0/authorize`，回调 `/auth-api/qq/oauth/callback` 换取 `access_token`，再调 `oauth2.0/me` 与 `user/get_user_info` 获取 **openid + unionid + QQ 昵称**；openid 唯一绑定账号，`qq_status='approved'`、`qq_verified_by='qq-oauth'`
+  - OAuth state 使用随机 token，SHA-256 存 `oauth_states` 表（10 分钟过期、一次性消费）；防 CSRF/重放
+  - 配置在 `/srv/simmc-track/data/qq-oauth.json`（chmod 600，不在仓库内）：
+    ```json
+    {
+      "app_id": "QQ互联 AppID",
+      "app_key": "QQ互联 AppKey",
+      "redirect_uri": "http://你的域名:44566/auth-api/qq/oauth/callback",
+      "public_base": "http://你的域名:44566"
+    }
+    ```
+    QQ 互联后台需登记同一个授权回调域（QQ 互联要求已备案域名，不能直接用 IP；当前未配置时登录页会提示「QQ 互联尚未配置」）
+  - QQ 互联官方 OAuth 只返回 openid / 昵称等，不返回 QQ 号本身；后台以 openid + 昵称识别 QQ 身份
 - **角色权限**：
-  - 游客：可查看地图（瓦片/战区/图层/历史/战场回放）与战略板绘制内容（只读）；**看不到实时玩家坐标**：玩家标签页被隐藏，`/tiles/players.json` 返回空列表，`/ws` 拒绝连接（关闭码 4403），`simmc-tracker.js` 检测到游客后也不连接 WS；不能调用绘制写接口（403）
-  - 成员：可查看实时玩家坐标（圆点 + 玩家列表 + WS 实时更新），并可在战略板上绘制/删除自己的绘制
-  - 管理员：拥有成员权限 + 右上角「管理」面板：用户列表与提权/降级（游客 ↔ 成员，不能修改管理员账号）、全部绘制记录（创建/删除审计日志）
-- **战略板**（右上角面板，成员/管理员）：
+  - 游客（QQ 已验证）：**安静模式**，只看到原地图（瓦片/战区/图层/历史/战场回放），不显示任何提示条或「游客模式」文字；玩家标签页隐藏、无实时玩家坐标（`/tiles/players.json` 返回空、`/ws` 拒绝连接 4403）；**看不到战略板内容**（`GET /auth-api/drawings` 返回 403，页面不加载战略板面板/绘制数据）；被提权为成员后页面会在约 12 秒内静默刷新成成员视图（也可 F5）
+  - 成员：可查看实时玩家坐标（圆点 + 玩家列表 + WS 实时更新），并可在战略板上绘制/删除自己的绘制、查看绘制记录
+  - 管理员：拥有成员权限 + 右上角「管理」面板：用户列表（显示 QQ 昵称与授权状态）与提权/降级（游客 ↔ 成员，不能修改管理员账号）、全部绘制记录（创建/删除审计日志）
+- **战略板**（仅成员/管理员，右上角面板）：
   - 工具：`箭头`（点起点+终点）、`路线`（多点折线，双击或点「完成路线」结束，Esc 取消）、`自由`（按住鼠标拖动自由绘制）、`表情`（16 个常用 emoji，选中后点击地图放置，可连续放）
   - 样式：9 个预设颜色 + 自定义取色器；线宽 2–12；每次绘制保存到 MySQL 并记录作者/时间/类型/颜色/几何数据
   - 同步：页面每 4 秒拉取 `/auth-api/drawings`，新增/删除自动重绘；点击记录可定位到对应绘制；成员可删除自己的绘制，管理员可删除任意绘制
   - 记录：`drawings` 保存当前绘制；`drawing_logs` 在每次创建/删除时追加一条（操作者 `username`、动作 `create/delete`、类型、颜色、完整 `geometry`、时间），管理面板「绘制记录」可查看
 - **认证后端**：`auth_server.py`（FastAPI + PyMySQL，监听 `127.0.0.1:44568`，systemd `simmc-auth.service`），nginx `/auth-api/` 反代：
-  - `POST /auth-api/register`、`/login`、`/logout`、`/bind-qq`、`/change-password`
-  - `GET /auth-api/me`、`/auth-api/nginx-auth`（nginx 子请求，校验登录且已绑定 QQ 返回 204）
-  - `GET/POST /auth-api/drawings`、`DELETE /auth-api/drawings/{id}`、`GET /auth-api/drawings/logs`
+  - `POST /auth-api/register`、`/login`、`/logout`、`/change-password`
+  - `GET /auth-api/qq/oauth/start`、`/auth-api/qq/oauth/callback`（QQ 互联 OAuth）
+  - `GET /auth-api/me`、`/auth-api/nginx-auth`（nginx 子请求，校验登录且 QQ 已验证返回 204；管理员放行）
+  - `GET/POST /auth-api/drawings`、`DELETE /auth-api/drawings/{id}`、`GET /auth-api/drawings/logs`（均仅成员/管理员）
   - `GET /auth-api/admin/users`、`POST /auth-api/admin/set-role`（仅管理员）
 - **MySQL**（MySQL 8.0，数据库 `simmc_auth`，utf8mb4；表结构见 `server/schema.sql`）：
-  - `users(id, username UNIQUE, password_hash, qq UNIQUE NULL, role ENUM('guest','member','admin'), created_at, updated_at, last_login_at)`
+  - `users(id, username UNIQUE, password_hash, qq, qq_openid UNIQUE, qq_unionid, qq_nickname, qq_status ENUM('none','approved'), qq_verified_at, qq_verified_by, role ENUM('guest','member','admin'), created_at, updated_at, last_login_at)`
   - `sessions(token_hash PK, user_id FK, created_at, expires_at, ip, user_agent)`（cookie `simmc_session`：HttpOnly + SameSite=Lax，30 天；DB 只存 token 的 SHA-256）
+  - `oauth_states(state_hash PK, user_id FK, next_path, expires_at, created_at)`（QQ OAuth state，10 分钟有效）
   - `drawings(id, user_id, username, kind ENUM('arrow','line','freehand','emoji'), color, width, emoji, size, geometry JSON, created_at)`
   - `drawing_logs(id, drawing_id, user_id, username, action ENUM('create','delete'), kind, color, geometry JSON, created_at)`
   - 数据库连接配置在 `/srv/simmc-track/data/auth-db.json`（chmod 600，不入库）；密码使用 PBKDF2-HMAC-SHA256（26 万次迭代 + 随机盐）
@@ -44,7 +60,7 @@
     ```bash
     cd /srv/simmc-track && ./venv/bin/python auth_server.py create-admin admin '新密码'
     ```
-  - 主后端 `app.py` 通过同一 MySQL `sessions+users` 校验 cookie：`/tiles/players.json` 仅成员/管理员返回数据，`/ws` 非成员关闭 4403
+  - 主后端 `app.py` 通过同一 MySQL `sessions+users` 校验 cookie：`/tiles/players.json` 仅已验证的成员/管理员返回数据，`/ws` 非成员关闭 4403
 
 ## 网页地图（前端）
 
@@ -86,11 +102,12 @@
 | `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片（转 WebP）、`settings.json`、`markers.json`（拆分为 `markers/*.json`）、注册图标、原站前端静态资源（含 worker）、`warzone.json`、历史快照 `history/`、战场数据 `tactical/`；ETag 增量，并发下载 |
 | `auth_server.py` | 认证 + 战略板后端（FastAPI + MySQL，127.0.0.1:44568） |
 | `schema.sql` | MySQL 建表 SQL（`users` / `sessions` / `drawings` / `drawing_logs`） |
-| `auth-web/login.html` | 登录/注册/绑定 QQ 页面（`/login`） |
+| `auth-web/login.html` | 登录/注册/QQ 官方授权绑定页面（`/login`） |
 | `orig-web/` | 原站前端镜像（`index.html`、`assets/`、`favicon.ico`）+ 注入的 `simmc-tracker.js` 与 `simmc-board.js` |
 | `orig/simmc-tracker.js` | 仓库源码：注入原站首页的玩家追踪脚本（按角色决定是否连 WS） |
 | `orig/simmc-board.js` | 仓库源码：注入原站首页的登录用户条/权限 UI/战略板绘制/管理面板 |
 | `data/auth-db.json` | MySQL 连接配置（chmod 600，不在仓库内） |
+| `data/qq-oauth.json` | QQ 互联 OAuth 配置（app_id / app_key / redirect_uri，chmod 600，不在仓库内） |
 | `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.webp`，约 1375 张 / ~80MB）+ `markers/` + `settings.json` + `warzone.json`（3.1MB） |
 | `mapdata/history/` | 历史快照镜像：`minecraft_overworld/index.json` + `blobs/*.json.gz`（506 个快照 / 1531 个块 / ~111MB） |
 | `mapdata/tactical/` | 战场回放数据镜像：`minecraft_overworld/index.json` + `kills/*.json` + `tracks/*.json.gz`（162 小时 / ~146MB） |
