@@ -35,7 +35,7 @@ SESSION_DAYS = 30
 PBKDF2_ITERATIONS = 260_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-DRAW_KINDS = ("arrow", "line", "freehand", "emoji")
+DRAW_KINDS = ("arrow", "line", "freehand", "emoji", "parcel")
 ROLE_PRESETS = {
     "guest": {"can_view_coords": 0, "can_draw": 0, "can_manage": 0},
     "member": {"can_view_coords": 1, "can_draw": 1, "can_manage": 0},
@@ -89,7 +89,7 @@ SCHEMA_STATEMENTS = [
         id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         user_id INT UNSIGNED DEFAULT NULL,
         username VARCHAR(32) NOT NULL,
-        kind ENUM('arrow', 'line', 'freehand', 'emoji') NOT NULL,
+        kind ENUM('arrow', 'line', 'freehand', 'emoji', 'parcel') NOT NULL,
         color CHAR(7) NOT NULL DEFAULT '#e53935',
         width TINYINT UNSIGNED NOT NULL DEFAULT 4,
         emoji VARCHAR(16) DEFAULT NULL,
@@ -202,6 +202,10 @@ def ensure_schema() -> None:
                     "is_owner = IF(role = 'admin' AND id = (SELECT MIN(id) FROM (SELECT id FROM users WHERE role = 'admin') t), 1, 0)"
                 )
             cur.execute("INSERT IGNORE INTO settings(k, v) VALUES ('registration_enabled', '1')")
+            cur.execute("SHOW COLUMNS FROM drawings LIKE 'kind'")
+            kind_col = cur.fetchone()
+            if kind_col and "parcel" not in str(kind_col.get("Type") or ""):
+                cur.execute("ALTER TABLE drawings MODIFY COLUMN kind ENUM('arrow','line','freehand','emoji','parcel') NOT NULL")
         conn.commit()
     finally:
         conn.close()
@@ -701,6 +705,36 @@ def validate_drawing(payload: Any) -> tuple[Optional[dict], Optional[str]]:
         return None, "线宽错误"
     if width < 1 or width > 16:
         return None, "线宽需在 1-16 之间"
+    if kind == "parcel":
+        cell = payload.get("cell")
+        if (not isinstance(cell, (list, tuple)) or len(cell) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in cell)):
+            return None, "地块坐标无效"
+        cx, cz = int(round(float(cell[0]))), int(round(float(cell[1])))
+        if abs(cx) > 100000 or abs(cz) > 100000:
+            return None, "地块坐标超出范围"
+        mode = payload.get("mode") if payload.get("mode") in ("territory", "cell") else "cell"
+        t_idx = payload.get("territory_index")
+        if not isinstance(t_idx, int) or isinstance(t_idx, bool) or t_idx < 1 or t_idx > 100000:
+            t_idx = None
+        t_id = payload.get("territory_id")
+        if not isinstance(t_id, int) or isinstance(t_id, bool) or t_id < 0 or t_id > 10**9:
+            t_id = None
+        t_name = payload.get("territory_name")
+        if not isinstance(t_name, str):
+            t_name = ""
+        t_name = t_name.strip()[:40]
+        if any(ord(ch) < 32 for ch in t_name):
+            t_name = ""
+        if mode == "territory" and not t_idx:
+            mode = "cell"
+        geometry = {
+            "cell": [cx, cz], "mode": mode,
+            "territory_index": t_idx if mode == "territory" else None,
+            "territory_id": t_id if mode == "territory" else None,
+            "territory_name": t_name if mode == "territory" else "",
+        }
+        return {"kind": kind, "color": color, "width": width, "emoji": None, "size": None, "geometry": geometry}, None
     if kind == "emoji":
         emoji = payload.get("emoji")
         if not isinstance(emoji, str):

@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS drawings (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     user_id INT UNSIGNED DEFAULT NULL,
     username VARCHAR(32) NOT NULL,
-    kind ENUM('arrow', 'line', 'freehand', 'emoji') NOT NULL,
+    kind ENUM('arrow', 'line', 'freehand', 'emoji', 'parcel') NOT NULL,
     color CHAR(7) NOT NULL DEFAULT '#e53935',
     width TINYINT UNSIGNED NOT NULL DEFAULT 4,
     emoji VARCHAR(16) DEFAULT NULL,

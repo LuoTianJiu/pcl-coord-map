@@ -3,8 +3,8 @@
   'use strict';
 
   var ROLE_LABEL = { guest: '游客', member: '成员', admin: '管理员' };
-  var KIND_LABEL = { arrow: '箭头', line: '路线', freehand: '自由绘制', emoji: '表情' };
-  var KIND_ICON = { arrow: '➤', line: '〰', freehand: '✏️', emoji: '🙂' };
+  var KIND_LABEL = { arrow: '箭头', line: '路线', freehand: '自由绘制', emoji: '表情', parcel: '地块' };
+  var KIND_ICON = { arrow: '➤', line: '〰', freehand: '✏️', emoji: '🙂', parcel: '▦' };
   var COLORS = ['#e53935', '#fb8c00', '#fdd835', '#43a047', '#00acc1', '#1e88e5', '#8e24aa', '#ffffff', '#111111'];
   var EMOJIS = ['🚩', '⚔️', '🛡️', '🏹', '🔥', '💀', '⭐', '👑', '🏰', '⚠️', '🎯', '🐎', '💰', '⛺', '🚢', '🚀'];
 
@@ -23,6 +23,12 @@
   var currentWidth = 4;
   var currentEmoji = '🚩';
   var emojiSize = 32;
+  var snapEnabled = true;
+  var parcelMode = 'territory';
+  var parcelData = null;
+  var parcelPromise = null;
+  var hoverGroup = null;
+  var hoverInfo = null;
   var els = {};
 
   var CSS = [
@@ -39,11 +45,16 @@
     '.sb-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 11px;background:rgba(255,255,255,.045);cursor:pointer;user-select:none;font-weight:700;letter-spacing:.03em}',
     '.sb-head .sb-arrow{color:#9fb0c2;font-size:11px;font-weight:400}',
     '.sb-body{padding:10px 11px 12px;max-height:calc(100vh - 170px);overflow:auto}',
-    '.sb-tools{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:9px}',
+    '.sb-tools{display:grid;grid-template-columns:repeat(5,1fr);gap:5px;margin-bottom:9px}',
     '.sb-tools button{appearance:none;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);color:#dce5ee;border-radius:8px;padding:7px 2px;font:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}',
     '.sb-tools button:hover{background:rgba(255,255,255,.11)}',
     '.sb-tools button.active{background:#d9b36c;border-color:#d9b36c;color:#24180a;font-weight:700}',
     '.sb-row{display:flex;align-items:center;gap:7px;margin-bottom:8px}',
+    '.sb-snap-row{display:flex;align-items:center;gap:6px;font-size:11.5px;color:#cbd5e1;margin:2px 0 7px;cursor:pointer;user-select:none}',
+    '.sb-snap-row input{accent-color:#d9b36c}',
+    '.sb-parcel-row{display:flex;align-items:center;gap:7px;margin-bottom:8px}',
+    '.sb-select{flex:1;height:26px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:6px;color:#e8edf3;font:inherit;font-size:11.5px;padding:0 6px}',
+    '.sb-hover-info{font-size:11px;color:#9fb4c9;min-height:16px;margin-bottom:6px;line-height:1.45;word-break:break-all}',
     '.sb-label{font-size:11px;color:#9aa7b7;flex:none;width:34px}',
     '.sb-colors{display:flex;gap:5px;flex-wrap:wrap;align-items:center}',
     '.sb-swatch{width:18px;height:18px;border-radius:5px;border:2px solid transparent;cursor:pointer;padding:0;box-shadow:0 0 0 1px rgba(255,255,255,.15)}',
@@ -219,11 +230,184 @@
     return Math.atan2(dy, dx) * 180 / Math.PI;
   }
 
+  function decodeRuns(b64, length) {
+    var out = new Uint16Array(length);
+    if (!b64) return out;
+    var bin = atob(b64);
+    var pos = 0;
+    for (var r = 0; r + 3 < bin.length; r += 4) {
+      var value = bin.charCodeAt(r) | (bin.charCodeAt(r + 1) << 8);
+      var count = bin.charCodeAt(r + 2) | (bin.charCodeAt(r + 3) << 8);
+      if (pos + count > length) count = length - pos;
+      if (count > 0) { out.fill(value, pos, pos + count); pos += count; }
+    }
+    return out;
+  }
+
+  function loadParcelData() {
+    if (parcelData) return Promise.resolve(parcelData);
+    if (parcelPromise) return parcelPromise;
+    parcelPromise = fetch('/tiles/minecraft_overworld/warzone.json', { cache: 'no-cache', credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (doc) {
+        if (!doc || !doc.grid) return null;
+        var W = Number(doc.grid.width) || 0;
+        var H = Number(doc.grid.height) || 0;
+        if (!W || !H) return null;
+        parcelData = {
+          width: W, height: H,
+          originX: Number(doc.grid.originX) || 0,
+          originZ: Number(doc.grid.originZ) || 0,
+          territory: decodeRuns(doc.grid.territory, W * H),
+          control: decodeRuns(doc.grid.control, W * H),
+          territories: doc.territories || [],
+          cities: doc.cities || [],
+          nations: doc.nations || [],
+          cellCache: new Map()
+        };
+        if (drawings.length) renderDrawings();
+        return parcelData;
+      })
+      .catch(function () { return null; });
+    return parcelPromise;
+  }
+
+  function charInfoAt(latlng) {
+    if (!parcelData) return null;
+    var wx = latlng.lng * 8;
+    var wz = -latlng.lat * 8;
+    var col = Math.floor(wx / 16) - parcelData.originX;
+    var row = Math.floor(wz / 16) - parcelData.originZ;
+    if (col < 0 || row < 0 || col >= parcelData.width || row >= parcelData.height) return null;
+    var cx = col + parcelData.originX;
+    var cz = row + parcelData.originZ;
+    var idx = row * parcelData.width + col;
+    var tv = parcelData.territory[idx] || 0;
+    var cv = parcelData.control[idx] || 0;
+    var territory = tv > 0 ? parcelData.territories[tv - 1] : null;
+    var city = cv > 0 ? parcelData.cities[cv - 1] : null;
+    var ownerCity = null;
+    var nation = null;
+    if (territory && typeof territory.owner === 'number') {
+      ownerCity = parcelData.cities[territory.owner] || parcelData.cities[territory.owner - 1] || null;
+      if (ownerCity && typeof ownerCity.nation === 'number') {
+        nation = parcelData.nations[ownerCity.nation] || parcelData.nations[ownerCity.nation - 1] || null;
+      }
+    }
+    return { cx: cx, cz: cz, col: col, row: row, territoryIndex: tv, territory: territory, city: city, ownerCity: ownerCity, nation: nation };
+  }
+
+  function chunkCenter(info) {
+    return L.latLng(-(info.cz * 2 + 1), info.cx * 2 + 1);
+  }
+
+  function chunkBounds(cx, cz) {
+    var west = cx * 2, east = (cx + 1) * 2;
+    var north = -(cz * 2), south = -((cz + 1) * 2);
+    return L.latLngBounds([south, west], [north, east]);
+  }
+
+  function snapLatLng(latlng) {
+    if (!snapEnabled || !parcelData) return latlng;
+    var info = charInfoAt(latlng);
+    return info ? chunkCenter(info) : latlng;
+  }
+
+  function parcelCells(tv) {
+    if (!parcelData || !tv) return null;
+    if (parcelData.cellCache.has(tv)) return parcelData.cellCache.get(tv);
+    var W = parcelData.width, H = parcelData.height, grid = parcelData.territory;
+    var ox = parcelData.originX, oz = parcelData.originZ;
+    var runs = [];
+    var minx = 1e9, maxx = -1e9, minz = 1e9, maxz = -1e9;
+    var cells = 0;
+    for (var row = 0; row < H; row++) {
+      var base = row * W;
+      var col = 0;
+      while (col < W) {
+        if (grid[base + col] === tv) {
+          var start = col;
+          while (col < W && grid[base + col] === tv) col++;
+          var cx1 = start + ox, cx2 = (col - 1) + ox, cz = row + oz;
+          runs.push([cx1, cx2, cz]);
+          cells += col - start;
+          if (cx1 < minx) minx = cx1;
+          if (cx2 > maxx) maxx = cx2;
+          if (cz < minz) minz = cz;
+          if (cz > maxz) maxz = cz;
+        } else {
+          col++;
+        }
+      }
+    }
+    var res = runs.length ? { runs: runs, cells: cells, bounds: [minx, minz, maxx, maxz] } : null;
+    parcelData.cellCache.set(tv, res);
+    return res;
+  }
+
+  function updateHover(latlng) {
+    if (!hoverGroup) return;
+    hoverGroup.clearLayers();
+    if (!tool || !isMember() || !parcelData) {
+      if (els.hoverInfo) els.hoverInfo.textContent = '';
+      return;
+    }
+    var info = charInfoAt(latlng);
+    if (!info) {
+      if (els.hoverInfo) els.hoverInfo.textContent = '地图范围外';
+      return;
+    }
+    hoverGroup.addLayer(L.rectangle(chunkBounds(info.cx, info.cz), {
+      pane: 'simmcBoardPane', color: '#ffffff', weight: 1.5, opacity: 0.8,
+      fill: false, dashArray: '4 4', interactive: false
+    }));
+    if (els.hoverInfo) {
+      var parts = [];
+      if (info.territory) parts.push('领土 ' + info.territory.name);
+      else parts.push('无领土');
+      if (info.nation) parts.push(info.nation.name);
+      if (info.ownerCity) parts.push(info.ownerCity.name);
+      if (info.city) parts.push('核心 ' + info.city.name);
+      parts.push('区块 ' + info.cx + ',' + info.cz);
+      els.hoverInfo.textContent = parts.join(' · ');
+    }
+  }
+
   function renderDrawings() {
     if (!boardGroup) return;
     boardGroup.clearLayers();
     drawings.forEach(function (d) {
       var g = d.geometry || {};
+      if (d.kind === 'parcel') {
+        var rings = [];
+        var bounds = null;
+        if (parcelData && g.mode === 'territory' && g.territory_index) {
+          var pc = parcelCells(g.territory_index);
+          if (pc && pc.runs.length) {
+            pc.runs.forEach(function (run) {
+              var cx1 = run[0], cx2 = run[1], cz = run[2];
+              var w = cx1 * 2, e = (cx2 + 1) * 2, n = -(cz * 2), so = -((cz + 1) * 2);
+              rings.push([[so, w], [so, e], [n, e], [n, w]]);
+            });
+            var b = pc.bounds;
+            bounds = [[-(b[3] + 1) * 2, b[0] * 2], [-b[1] * 2, (b[2] + 1) * 2]];
+          }
+        }
+        if (!rings.length && g.cell && g.cell.length === 2) {
+          var cx = Number(g.cell[0]) || 0, cz = Number(g.cell[1]) || 0;
+          var w2 = cx * 2, e2 = (cx + 1) * 2, n2 = -(cz * 2), s2 = -((cz + 1) * 2);
+          rings.push([[s2, w2], [s2, e2], [n2, e2], [n2, w2]]);
+          bounds = [[s2, w2], [n2, e2]];
+        }
+        if (rings.length) {
+          boardGroup.addLayer(L.polygon(rings, {
+            pane: 'simmcBoardPane', stroke: false,
+            fillColor: d.color || '#e53935', fillOpacity: 0.32, interactive: false
+          }));
+          d._focus = bounds;
+        }
+        return;
+      }
       if (d.kind === 'emoji') {
         var pt = g.point || [0, 0];
         var size = Math.max(12, Math.min(96, Number(d.size) || 32));
@@ -288,7 +472,10 @@
       var item = el('div', 'sb-item');
       item.appendChild(el('span', 'sb-kind', d.kind === 'emoji' ? (d.emoji || '🙂') : (KIND_ICON[d.kind] || '•')));
       var meta = el('div', 'sb-meta');
-      meta.appendChild(el('div', 'sb-title', d.username + ' · ' + (KIND_LABEL[d.kind] || d.kind)));
+      var kindText = d.kind === 'parcel'
+        ? ('地块' + (d.geometry && d.geometry.territory_name ? ' ' + d.geometry.territory_name : (d.geometry && d.geometry.cell ? ' ' + d.geometry.cell.join(',') : '')))
+        : (KIND_LABEL[d.kind] || d.kind);
+      meta.appendChild(el('div', 'sb-title', d.username + ' · ' + kindText));
       meta.appendChild(el('div', 'sb-sub', fmtTime(d.created_ms)));
       item.appendChild(meta);
       if (canSeeDelete && (me.can_manage || d.user_id === me.id)) {
@@ -296,7 +483,6 @@
         del.type = 'button';
         del.addEventListener('click', function (ev) {
           ev.stopPropagation();
-          if (!window.confirm('删除这条绘制？')) return;
           api('/auth-api/drawings/' + d.id, 'DELETE').then(function (res) {
             if (!res.ok) { toast(res.error || '删除失败'); return; }
             toast('已删除');
@@ -355,8 +541,10 @@
     else if (tool === 'line') text = draft.length ? ('已选 ' + draft.length + ' 个点：双击地图或点「完成」结束（Esc 取消）') : '依次点击地图添加路线节点';
     else if (tool === 'freehand') text = '按住鼠标左键在地图上拖动自由绘制（松开结束，Esc 取消）';
     else if (tool === 'emoji') text = '选择表情后，点击地图放置（可连续放置多个）';
+    else if (tool === 'parcel') text = parcelMode === 'territory' ? '点击已有地块：按领土边界整块填充（无领土时填充当前 16×16 区块）；按住 Shift 可填充单个区块' : '点击地图：填充当前 16×16 区块';
     els.hint.textContent = text;
     els.hint.hidden = !text;
+    if (els.parcelRow) els.parcelRow.style.display = tool === 'parcel' ? 'flex' : 'none';
     if (els.actions) els.actions.style.display = (tool === 'line' && draft.length) || (tool === 'arrow' && draft.length) ? 'flex' : 'none';
     if (els.finishBtn) els.finishBtn.style.display = tool === 'line' ? '' : 'none';
   }
@@ -382,6 +570,8 @@
     updateToolButtons();
     updateCursor();
     updateHint();
+    if (hoverGroup) hoverGroup.clearLayers();
+    if (els.hoverInfo) els.hoverInfo.textContent = '';
   }
 
   function renderDraftPreview() {
@@ -402,7 +592,22 @@
 
   function onMapClick(e) {
     if (!tool || !isMember()) return;
-    var ll = e.latlng;
+    var raw = e.latlng;
+    if (tool === 'parcel') {
+      var info = charInfoAt(raw);
+      if (!info) { toast('这里不在已有地块范围内'); return; }
+      var useTerritory = parcelMode === 'territory' && !(e.originalEvent && e.originalEvent.shiftKey) && info.territoryIndex && info.territory;
+      submitDrawing({
+        kind: 'parcel', color: currentColor, width: 1,
+        cell: [info.cx, info.cz],
+        mode: useTerritory ? 'territory' : 'cell',
+        territory_index: useTerritory ? info.territoryIndex : null,
+        territory_id: useTerritory && info.territory ? info.territory.id : null,
+        territory_name: useTerritory && info.territory ? info.territory.name : ''
+      });
+      return;
+    }
+    var ll = snapLatLng(raw);
     if (tool === 'arrow') {
       if (!draft.length) {
         draft = [ll];
@@ -453,13 +658,15 @@
 
   function onMapMouseMove(e) {
     if (!tool || !isMember()) return;
+    updateHover(e.latlng);
+    var ll = snapLatLng(e.latlng);
     if (tool === 'arrow' && draft.length === 1) {
       clearPreview();
-      addPreview(L.polyline([draft[0], e.latlng], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.7, dashArray: '6 5', interactive: false }));
+      addPreview(L.polyline([draft[0], ll], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.7, dashArray: '6 5', interactive: false }));
       addPreview(L.circleMarker(draft[0], { pane: 'simmcBoardPane', radius: 4, color: currentColor, weight: 2, fillColor: currentColor, fillOpacity: 0.9, interactive: false }));
     } else if (tool === 'line' && draft.length) {
       renderDraftPreview();
-      addPreview(L.polyline([draft[draft.length - 1], e.latlng], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.55, dashArray: '4 5', interactive: false }));
+      addPreview(L.polyline([draft[draft.length - 1], ll], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.55, dashArray: '4 5', interactive: false }));
     }
   }
 
@@ -470,7 +677,7 @@
     e.stopPropagation();
     strokeActive = true;
     map.dragging.disable();
-    draft = [map.mouseEventToLatLng(e)];
+    draft = [snapLatLng(map.mouseEventToLatLng(e))];
     clearPreview();
     var line = addPreview(L.polyline(draft, { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.85, interactive: false }));
     line._freehand = true;
@@ -480,9 +687,9 @@
   function freehandMove(e) {
     if (!strokeActive) return;
     e.preventDefault();
-    var ll = map.mouseEventToLatLng(e);
+    var ll = snapLatLng(map.mouseEventToLatLng(e));
     var last = draft[draft.length - 1];
-    if (last && map.distance(last, ll) < 1.2) return;
+    if (last && map.distance(last, ll) < 0.2) return;
     draft.push(ll);
     for (var i = previewLayers.length - 1; i >= 0; i--) {
       var layer = previewLayers[i];
@@ -561,7 +768,7 @@
 
     if (isMember()) {
       var tools = el('div', 'sb-tools');
-      [['arrow', '箭头'], ['line', '路线'], ['freehand', '自由'], ['emoji', '表情']].forEach(function (pair) {
+      [['arrow', '箭头'], ['line', '路线'], ['freehand', '自由'], ['emoji', '表情'], ['parcel', '地块']].forEach(function (pair) {
         var btn = el('button', null, pair[1]);
         btn.type = 'button';
         btn.setAttribute('data-tool', pair[0]);
@@ -626,6 +833,44 @@
         emojiRow.appendChild(b);
       });
       body.appendChild(emojiRow);
+
+      var snapRow = el('label', 'sb-snap-row');
+      var snapCb = document.createElement('input');
+      snapCb.type = 'checkbox';
+      snapCb.id = 'sb-snap';
+      snapCb.checked = snapEnabled;
+      snapCb.addEventListener('change', function () {
+        snapEnabled = snapCb.checked;
+        updateHint();
+      });
+      snapRow.appendChild(snapCb);
+      snapRow.appendChild(document.createTextNode('吸附已有地块（对齐 16×16 区块中心）'));
+      body.appendChild(snapRow);
+
+      var parcelRow = el('div', 'sb-parcel-row');
+      parcelRow.style.display = 'none';
+      parcelRow.appendChild(el('span', 'sb-label', '地块'));
+      var psel = document.createElement('select');
+      psel.className = 'sb-select';
+      psel.id = 'sb-parcel-mode';
+      [['territory', '整块领土（Shift 单区块）'], ['cell', '单个 16×16 区块']].forEach(function (opt) {
+        var o = document.createElement('option');
+        o.value = opt[0]; o.textContent = opt[1];
+        if (opt[0] === parcelMode) o.selected = true;
+        psel.appendChild(o);
+      });
+      psel.addEventListener('change', function () {
+        parcelMode = psel.value;
+        updateHint();
+      });
+      parcelRow.appendChild(psel);
+      body.appendChild(parcelRow);
+      els.parcelRow = parcelRow;
+      els.parcelModeSel = psel;
+
+      var hinfo = el('div', 'sb-hover-info');
+      body.appendChild(hinfo);
+      els.hoverInfo = hinfo;
 
       var hint = el('div', 'sb-hint');
       hint.hidden = true;
@@ -858,7 +1103,6 @@
     var logoutBtn = el('button', 'sb-btn', '强制下线');
     logoutBtn.type = 'button';
     logoutBtn.addEventListener('click', function () {
-      if (!window.confirm('强制下线 ' + u.username + ' 的所有登录会话？')) return;
       api('/auth-api/admin/force-logout', 'POST', { user_id: u.id }).then(function (res) {
         if (!res.ok) { toast(res.error || '操作失败'); return; }
         toast('已强制下线');
@@ -868,7 +1112,6 @@
     var delBtn = el('button', 'sb-btn danger', '删除账号');
     delBtn.type = 'button';
     delBtn.addEventListener('click', function () {
-      if (!window.confirm('确定永久删除账号 ' + u.username + ' ？该操作不可恢复。')) return;
       api('/auth-api/admin/delete-user', 'POST', { user_id: u.id }).then(function (res) {
         if (!res.ok) { toast(res.error || '删除失败'); return; }
         toast('已删除 ' + u.username);
@@ -972,7 +1215,9 @@
         tr.appendChild(el('td', null, KIND_LABEL[log.kind] || log.kind));
         var summary = log.kind === 'emoji'
           ? ((log.geometry && log.geometry.point) ? String(log.geometry.emoji || '') + ' @ ' + log.geometry.point.map(function (v) { return Number(v).toFixed(2); }).join(', ') : '')
-          : ((log.geometry && log.geometry.points) ? (log.geometry.points.length + ' 点 · ' + log.color) : '');
+          : (log.kind === 'parcel'
+            ? ((log.geometry && log.geometry.mode === 'territory' && log.geometry.territory_name ? '领土 ' + log.geometry.territory_name : ('区块 ' + ((log.geometry && log.geometry.cell) || []).join(','))) + ' · ' + log.color)
+            : ((log.geometry && log.geometry.points) ? (log.geometry.points.length + ' 点 · ' + log.color) : ''));
         tr.appendChild(el('td', 'sb-muted', summary));
         tbody.appendChild(tr);
       });
@@ -1050,6 +1295,7 @@
     injectCss();
     ensurePane();
     boardGroup = L.layerGroup().addTo(map);
+    hoverGroup = L.layerGroup().addTo(map);
     var wrap = el('div');
     wrap.id = 'simmc-board-ui';
     document.body.appendChild(wrap);
@@ -1072,6 +1318,10 @@
       map.on('click', onMapClick);
       map.on('dblclick', onMapDblClick);
       map.on('mousemove', onMapMouseMove);
+      map.getContainer().addEventListener('mouseleave', function () {
+        if (hoverGroup) hoverGroup.clearLayers();
+        if (els.hoverInfo) els.hoverInfo.textContent = '';
+      });
 
       var container = map.getContainer();
       container.addEventListener('pointerdown', freehandDown, true);
@@ -1080,6 +1330,7 @@
       container.addEventListener('pointercancel', freehandUp, true);
       window.addEventListener('keydown', onKeyDown);
 
+      loadParcelData();
       fetchDrawings(true);
       pollTimer = setInterval(function () { fetchDrawings(false); }, 4000);
     } else {
@@ -1102,7 +1353,8 @@
       get tool() { return tool; },
       refresh: fetchDrawings,
       openAdmin: openModal,
-      selectTool: setTool
+      selectTool: setTool,
+      get parcelData() { return parcelData; }
     };
   }
 
