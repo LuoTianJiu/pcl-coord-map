@@ -286,6 +286,8 @@ foreach ($item in @(@{ Src = 'PclHarmony.dll';           Dst = 'PclHarmony.dll' 
     }
     else {
         Copy-Item -LiteralPath $source -Destination $dest -Force
+        # clear the "downloaded from the internet" mark so .NET loads the assembly
+        Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue
         Write-Step "copied $($item.Dst)"
     }
 }
@@ -410,6 +412,15 @@ $admAsm.SetAttribute('value', $ManagerAssembly)
 $admType = Get-Or-Add-Child -Parent $runtime -Name 'appDomainManagerType'
 $admType.SetAttribute('value', $ManagerType)
 
+# Allow Assembly.LoadFrom for files that still carry the internet mark (Zone.Identifier).
+# Without this, plugins downloaded as part of a zip fail with HRESULT 0x80131515.
+$loadRemote = $runtime.SelectSingleNode('loadFromRemoteSources')
+if ($null -eq $loadRemote) {
+    $loadRemote = $xml.CreateElement('loadFromRemoteSources')
+    $null = $runtime.AppendChild($loadRemote)
+}
+$loadRemote.SetAttribute('enabled', 'true')
+
 $settings = New-Object System.Xml.XmlWriterSettings
 $settings.Indent = $true
 $settings.IndentChars = '  '
@@ -423,6 +434,7 @@ Write-Step '  startup/supportedRuntime    = v4.0 / .NETFramework,Version=v4.8'
 Write-Step "  AppContextSwitchOverrides  = $($switch.GetAttribute('value'))"
 Write-Step "  appDomainManagerAssembly   = $ManagerAssembly"
 Write-Step "  appDomainManagerType       = $ManagerType"
+Write-Step "  loadFromRemoteSources      = true"
 
 # --------------------------------------------------------------- verify result ---
 $verify = New-Object System.Xml.XmlDocument

@@ -152,6 +152,18 @@ powershell -ExecutionPolicy Bypass -File .\pcl-plugin\uninstall-full.ps1 -Target
 - 接收方步骤：退出 PCL → 解压 → 双击 `安装到PCL.cmd`（放在 PCL 目录里会自动识别；否则粘贴 PCL 目录路径）→ 启动 PCL → 百宝箱 → 今日人品 填用户 ID / 框选区域 / 保存 → 千万别点 开始采集 → 打开网页
 - 安装包不含 PCL 本体（PCL 许可不允许再分发），只含加载器与插件；服务器地址已写死在插件默认值里，接收方无需填写
 
+## 常见问题
+
+- **安装后百宝箱还是旧功能**：先看 `<PCL目录>\PclHarmony.log`：
+  - 出现 `cannot load "CoordTracker.dll": FileLoadException ... 0x80131515` / `尝试从一个网络位置加载程序集`：下载来的 zip 给 DLL 打了 Windows 网络标记（Zone.Identifier），.NET 拒绝 `LoadFrom`。新版 `安装到PCL.cmd` 会自动 `Unblock-File`，并在 `exe.config` 写入 `<loadFromRemoteSources enabled="true" />`；旧安装包可手动修复：
+    ```powershell
+    Get-ChildItem "D:\你的\PCL 目录" -Recurse -File | Unblock-File
+    ```
+    或右键下载的 zip → 属性 → 勾选「解除锁定」后重新解压，再重启 PCL；也可在 `Plain Craft Launcher 2.exe.config` 的 `<runtime>` 里加 `<loadFromRemoteSources enabled="true" />`。
+  - 日志不存在：装错目录 / 不是从安装目录的 exe 启动 / 杀软隔离了 `PclHarmony.dll`、`0Harmony.dll` / PCL 安装后没重启。
+  - 正常日志应有 `plugin: loaded 'Pcl.CoordTracker' OK, harmony="Pcl.CoordTracker", patch count=2`。
+- **卸载**：关闭 PCL 后运行安装包里的 `卸载.cmd`（内部调用 `uninstall-full.ps1`），会删除加载器/插件/日志/`coord-track.json`，并把 `Plain Craft Launcher 2.exe.config` 里的注入节点清掉；如果该文件是安装时生成的（只剩 startup/supportedRuntime）会整个删掉，恢复到安装前状态。
+
 ## 限制
 
 - 需要 PCL 保持运行（隐藏/最小化到托盘都可以），且 Minecraft 画面在屏幕上可见；MC 最小化或被遮挡时识别失败、不上报

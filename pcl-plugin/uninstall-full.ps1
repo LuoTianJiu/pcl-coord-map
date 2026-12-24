@@ -1,13 +1,17 @@
-<#
+﻿<#
 .SYNOPSIS
-    Fully removes the PCL coordinates tracker (loader + plugin + logs + config).
+    Fully removes the PCL coordinates tracker and restores the PCL folder to its
+    pre-install state.
 .DESCRIPTION
-    Runs PCL-Harmony's uninstall.ps1 first (removes PclHarmony.dll / 0Harmony.dll and
-    cleans the exe.config injection nodes), then removes the remaining files created
-    by the plugin install:
-      PclHarmony.Contract.dll, PclHarmony.log, plugins\CoordTracker.dll,
-      generated Plain Craft Launcher 2.exe.config (only when it has nothing but
-      startup/supportedRuntime left), PCL\PCL\coord-track.json (unless -KeepConfig).
+    Deletes everything the installer created:
+      - PclHarmony.dll, PclHarmony.Contract.dll, 0Harmony.dll, PclHarmony.log
+      - plugins\CoordTracker.dll (plugins\ folder too when empty)
+      - PCL\PCL\coord-track.json (+ .tmp/.bak/.orig leftovers) unless -KeepConfig
+      - the PCL-Harmony entries in Plain Craft Launcher 2.exe.config:
+        appDomainManagerAssembly / appDomainManagerType, the two
+        AppContextSwitchOverrides switches and loadFromRemoteSources.
+        If the config has nothing left besides startup/supportedRuntime it is
+        deleted entirely (installer generated it when PCL originally had none).
     PCL itself, .minecraft and any other plugins are left untouched.
 .EXAMPLE
     .\uninstall-full.ps1 -TargetDir "D:\你的\PCL 目录"
@@ -38,13 +42,7 @@ if ($running.Count -gt 0) {
     exit 1
 }
 
-# 1) PCL-Harmony uninstaller (loader DLLs + config injection nodes)
-$baseUninstall = Join-Path $PSScriptRoot 'uninstall.ps1'
-if (Test-Path -LiteralPath $baseUninstall -PathType Leaf) {
-    & $baseUninstall -TargetDir $TargetDir
-}
-
-# 2) remaining loader/plugin files
+# 1) loader / plugin / log files
 foreach ($name in @('PclHarmony.dll', 'PclHarmony.Contract.dll', '0Harmony.dll', 'PclHarmony.log')) {
     $p = Join-Path $TargetDir $name
     if (Test-Path -LiteralPath $p -PathType Leaf) {
@@ -70,20 +68,65 @@ if (Test-Path -LiteralPath $pluginsDir -PathType Container) {
     }
 }
 
-# 3) plugin config (ID / region settings)
+# 2) plugin config (ID / region / interval settings)
 if (-not $KeepConfig) {
-    $cfg = Join-Path $TargetDir 'PCL\PCL\coord-track.json'
-    if (Test-Path -LiteralPath $cfg -PathType Leaf) {
-        Remove-Item -LiteralPath $cfg -Force
-        Write-Host '[uninstall] deleted PCL\PCL\coord-track.json'
+    $cfgDir = Join-Path $TargetDir 'PCL\PCL'
+    if (Test-Path -LiteralPath $cfgDir -PathType Container) {
+        Get-ChildItem -LiteralPath $cfgDir -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'coord-track.json*' } |
+            ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Force
+                Write-Host "[uninstall] deleted PCL\PCL\$($_.Name)"
+            }
     }
 }
 
-# 4) generated exe.config: delete only if nothing but startup/supportedRuntime is left
+# 3) restore Plain Craft Launcher 2.exe.config
 $ec = Join-Path $TargetDir 'Plain Craft Launcher 2.exe.config'
 if (Test-Path -LiteralPath $ec -PathType Leaf) {
     try {
         [xml]$xml = Get-Content -Raw -Encoding UTF8 -LiteralPath $ec
+        $runtime = $xml.SelectSingleNode('configuration/runtime')
+        if ($null -ne $runtime) {
+            foreach ($nodeName in @('appDomainManagerAssembly', 'appDomainManagerType', 'loadFromRemoteSources')) {
+                $nodes = @($runtime.SelectNodes($nodeName))
+                foreach ($n in $nodes) {
+                    $null = $n.ParentNode.RemoveChild($n)
+                    Write-Host "[uninstall] removed <$nodeName> from config"
+                }
+            }
+            $switch = $runtime.SelectSingleNode('AppContextSwitchOverrides')
+            if ($null -ne $switch) {
+                $owned = @('Switch.System.IO.UseLegacyPathHandling', 'Switch.System.IO.BlockLongPaths')
+                $kept = New-Object System.Collections.Generic.List[string]
+                foreach ($pair in ([string]$switch.GetAttribute('value') -split ';')) {
+                    $pair = $pair.Trim()
+                    if (-not $pair) { continue }
+                    $name = $pair
+                    $eq = $name.IndexOf('=')
+                    if ($eq -ge 0) { $name = $name.Substring(0, $eq).Trim() }
+                    $isOwned = $false
+                    foreach ($o in $owned) {
+                        if ([string]::Equals($name, $o, [System.StringComparison]::OrdinalIgnoreCase)) { $isOwned = $true; break }
+                    }
+                    if (-not $isOwned) { $kept.Add($pair) }
+                }
+                if ($kept.Count -eq 0) {
+                    $null = $switch.ParentNode.RemoveChild($switch)
+                    Write-Host '[uninstall] removed <AppContextSwitchOverrides>'
+                }
+                elseif ($kept.Count -lt ($switch.GetAttribute('value') -split ';' | Where-Object { $_.Trim() }).Count) {
+                    $switch.SetAttribute('value', ($kept -join ';'))
+                    Write-Host '[uninstall] trimmed <AppContextSwitchOverrides>'
+                }
+            }
+            $runtimeElements = @($runtime.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+            if ($runtimeElements.Count -eq 0) {
+                $null = $runtime.ParentNode.RemoveChild($runtime)
+                Write-Host '[uninstall] removed empty <runtime>'
+            }
+        }
+
         $otherElements = @($xml.configuration.ChildNodes | Where-Object { $_.NodeType -eq 'Element' -and $_.Name -ne 'startup' })
         $startupOther = @()
         if ($xml.configuration.startup) {
@@ -94,13 +137,20 @@ if (Test-Path -LiteralPath $ec -PathType Leaf) {
             Write-Host '[uninstall] deleted generated Plain Craft Launcher 2.exe.config'
         }
         else {
+            $settings = New-Object System.Xml.XmlWriterSettings
+            $settings.Indent = $true
+            $settings.IndentChars = '  '
+            $settings.Encoding = New-Object System.Text.UTF8Encoding($false)
+            $settings.NewLineChars = "`r`n"
+            $writer = [System.Xml.XmlWriter]::Create($ec, $settings)
+            try { $xml.Save($writer) } finally { $writer.Dispose() }
             Write-Host '[uninstall] kept Plain Craft Launcher 2.exe.config (contains other settings)'
         }
     }
     catch {
-        Write-Host '[uninstall] kept Plain Craft Launcher 2.exe.config (could not parse)'
+        Write-Host "[uninstall] WARN: could not clean exe.config ($($_.Exception.Message)); delete it manually if PCL was not configured before."
     }
 }
 
 Write-Host ''
-Write-Host '[uninstall] 完成：加载器 / 插件 / 日志 / 配置已清理，PCL 本体与 .minecraft 未动。'
+Write-Host '[uninstall] 完成：已恢复到安装前状态（仅保留 PCL 本体、.minecraft 与 PCL 原有数据）。'
