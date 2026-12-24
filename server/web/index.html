@@ -127,6 +127,15 @@
   .leaflet-tooltip-right.map-tooltip::before { border-right-color: rgba(13, 18, 26, 0.96); }
   .map-tooltip b { color: #fff; }
 
+  .map-popup .leaflet-popup-content-wrapper {
+    background: rgba(13, 18, 26, 0.97); color: var(--text);
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.5);
+  }
+  .map-popup .leaflet-popup-tip { background: rgba(13, 18, 26, 0.97); }
+  .map-popup .leaflet-popup-content { margin: 10px 12px; font-size: 12px; line-height: 1.6; }
+  .map-popup .leaflet-popup-close-button { color: var(--muted) !important; }
+
   @media (max-width: 720px) {
     #header { left: 10px; top: 10px; padding: 8px 12px; min-width: 0; gap: 8px;
       max-width: calc(100vw - 140px); }
@@ -204,11 +213,39 @@
     catch (e) { return {}; }
   }
   function saveLayerPrefs() {
+    const obj = {};
+    markerLayers.forEach(function (d) { obj[d.def.id] = d.enabled; });
+    try { localStorage.setItem('simmc-coord-layer-prefs', JSON.stringify(obj)); } catch (e) {}
     try {
-      const obj = {};
-      markerLayers.forEach(function (d) { obj[d.def.id] = d.enabled; });
-      localStorage.setItem('simmc-coord-layer-prefs', JSON.stringify(obj));
+      fetch('/api/layer-prefs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prefs: obj })
+      }).catch(function () {});
     } catch (e) {}
+  }
+
+  function applyServerPrefs(prefs) {
+    if (!map || !prefs) return;
+    let changed = false;
+    markerLayers.forEach(function (desc) {
+      const v = Object.prototype.hasOwnProperty.call(prefs, desc.def.id) ? !!prefs[desc.def.id] : !desc.def.hide;
+      if (desc.enabled !== v) { desc.enabled = v; changed = true; }
+    });
+    Object.keys(layerPrefs).forEach(function (k) { delete layerPrefs[k]; });
+    Object.keys(prefs).forEach(function (k) { layerPrefs[k] = !!prefs[k]; });
+    if (!changed) return;
+    buildLayerPanel();
+    const toLoad = markerLayers.filter(function (d) { return d.enabled && !d.built && !d.loading; });
+    if (toLoad.length) {
+      Promise.all(toLoad.map(function (d) { return loadLayerData(d, false); })).then(function () {
+        syncLayerVisibility();
+        applyZoomState();
+      });
+    } else {
+      syncLayerVisibility();
+      applyZoomState();
+    }
   }
 
   function hashColor(id) {
@@ -249,7 +286,7 @@
 
     canvasRenderer = L.canvas({ padding: 0.5 });
 
-    L.tileLayer('/tiles/minecraft_overworld/{z}/{x}_{y}.png', {
+    L.tileLayer('/tiles/minecraft_overworld/{z}/{x}_{y}.webp', {
       tileSize: 512,
       minNativeZoom: 0,
       maxNativeZoom: maxZoom,
@@ -477,15 +514,6 @@
     });
   }
 
-  function toLatLngs(points) {
-    // points: [polygon][ring][{x,z}]
-    return points.map(function (poly) {
-      return poly.map(function (ring) {
-        return ring.map(function (p) { return toLatLng(p.x, p.z); });
-      });
-    });
-  }
-
   function buildLabel(desc, m) {
     const span = document.createElement('span');
     span.className = 'squaremap-label-text';
@@ -506,42 +534,99 @@
     return marker;
   }
 
+  function toLatLngAny(arr) {
+    if (!Array.isArray(arr)) return arr;
+    return arr.map(function (item) {
+      if (Array.isArray(item)) return toLatLngAny(item);
+      return toLatLng(item.x, item.z);
+    });
+  }
+
+  function styleOpts(m, interactive, fillDefault) {
+    const opts = {
+      color: m.color || '#ffffff',
+      weight: m.weight == null ? 1 : m.weight,
+      opacity: m.opacity == null ? 1 : m.opacity,
+      fill: m.fill !== undefined ? !!m.fill : (fillDefault !== false),
+      fillColor: m.fillColor || m.color || '#808080',
+      fillOpacity: m.fillOpacity == null ? 0.5 : m.fillOpacity,
+      renderer: canvasRenderer,
+      lineJoin: m.lineJoin || 'round',
+      lineCap: m.lineCap || 'round',
+      interactive: interactive
+    };
+    if (m.dashArray) opts.dashArray = m.dashArray;
+    if (m.fillRule) opts.fillRule = m.fillRule;
+    return opts;
+  }
+
+  function bindInteractions(layer, m, interactive) {
+    if (!interactive) return layer;
+    if (m.tooltip) {
+      layer.bindTooltip(m.tooltip, {
+        sticky: true, direction: m.tooltip_direction || 'top', opacity: 1,
+        className: 'map-tooltip', maxWidth: 360
+      });
+    }
+    if (m.popup) {
+      layer.bindPopup(m.popup, { maxWidth: 400, className: 'map-popup' });
+    }
+    return layer;
+  }
+
+  function buildShape(m, interactive, group) {
+    let shape = null;
+    if (m.type === 'polygon') {
+      shape = L.polygon(toLatLngAny(m.points || []), styleOpts(m, interactive, true));
+    } else if (m.type === 'polyline') {
+      shape = L.polyline(toLatLngAny(m.points || []), styleOpts(m, interactive, false));
+    } else if (m.type === 'rectangle') {
+      const pts = m.points || [];
+      if (pts.length < 2) return;
+      shape = L.rectangle(
+        [toLatLng(pts[0].x, pts[0].z), toLatLng(pts[1].x, pts[1].z)],
+        styleOpts(m, interactive, true)
+      );
+    } else if (m.type === 'circle') {
+      if (!m.center) return;
+      const opts = styleOpts(m, interactive, true);
+      opts.radius = (m.radius || 0) * scale;
+      shape = L.circle(toLatLng(m.center.x, m.center.z), opts);
+    } else if (m.type === 'ellipse') {
+      if (!m.center) return;
+      const rx = m.radiusX == null ? (m.radiusZ || 0) : m.radiusX;
+      const rz = m.radiusZ == null ? (m.radiusX || 0) : m.radiusZ;
+      const pts = [];
+      for (let i = 0; i < 48; i++) {
+        const a = (i / 48) * Math.PI * 2;
+        pts.push(toLatLng(m.center.x + Math.cos(a) * rx, m.center.z + Math.sin(a) * rz));
+      }
+      shape = L.polygon(pts, styleOpts(m, interactive, true));
+    }
+    if (!shape) return;
+    bindInteractions(shape, m, interactive);
+    shape.addTo(group);
+  }
+
   function buildLayer(desc) {
     const def = desc.def;
     const markers = def.markers || [];
     const group = L.layerGroup();
-    const isHeavy = def.id === 'warzone_control_cores' || def.id === 'warzone_terrain' || def.id === 'squaremap-worldborder';
+    const isHeavy = def.id === 'warzone_control_cores' || def.id === 'warzone_terrain' ||
+      def.id === 'squaremap-worldborder' || markers.length > 1500;
     desc.labels = [];
     desc.icons = [];
     desc.iconFactor = 1;
 
     for (let mi = 0; mi < markers.length; mi++) {
       const m = markers[mi];
-      if (m.type === 'polygon') {
-        const opts = {
-          color: m.color || '#ffffff',
-          weight: m.weight == null ? 1 : m.weight,
-          opacity: m.opacity == null ? 1 : m.opacity,
-          fillColor: m.fillColor || m.color || '#808080',
-          fillOpacity: m.fillOpacity == null ? 0.5 : m.fillOpacity,
-          renderer: canvasRenderer,
-          lineJoin: 'round',
-          interactive: !isHeavy
-        };
-        const poly = L.polygon(toLatLngs(m.points), opts);
-        if (!isHeavy && m.tooltip) {
-          poly.bindTooltip(m.tooltip, { sticky: true, direction: 'top', opacity: 1, className: 'map-tooltip', maxWidth: 340 });
-        }
-        poly.addTo(group);
-      } else if (m.type === 'polyline') {
-        const pts = (m.points || []).map(function (p) { return toLatLng(p.x, p.z); });
-        L.polyline(pts, {
-          color: m.color || '#ff0000', weight: m.weight == null ? 1 : m.weight,
-          opacity: 0.6, interactive: false, renderer: canvasRenderer
-        }).addTo(group);
+      if (m.type === 'polygon' || m.type === 'polyline' || m.type === 'rectangle' ||
+          m.type === 'circle' || m.type === 'ellipse') {
+        buildShape(m, !isHeavy, group);
       } else if (m.type === 'label') {
-        buildLabel(desc, m).addTo(group);
+        if (m.center) buildLabel(desc, m).addTo(group);
       } else if (m.type === 'icon') {
+        if (!m.point) continue;
         const size = m.size || { x: 16, z: 16 };
         const anchor = m.anchor || { x: size.x / 2, z: size.z / 2 };
         const base = {
@@ -551,9 +636,7 @@
           tooltipAnchor: [0, -(size.z / 2 + 4)]
         };
         const marker = L.marker(toLatLng(m.point.x, m.point.z), { icon: L.icon(base), keyboard: false });
-        if (m.tooltip) {
-          marker.bindTooltip(m.tooltip, { direction: 'top', opacity: 1, className: 'map-tooltip', maxWidth: 320 });
-        }
+        bindInteractions(marker, m, true);
         if (def.icon_scale) desc.icons.push({ marker: marker, base: base });
         marker.addTo(group);
       }
@@ -717,6 +800,15 @@
       .catch(function (err) { markerLoading = false; console.warn('markers index failed:', err); });
   }
 
+  let markersStarted = false;
+  function startMarkersOnce() {
+    if (markersStarted) return;
+    markersStarted = true;
+    loadMarkerIndex();
+    // keep overlay data in sync with the hourly server mirror
+    setInterval(loadMarkerIndex, 3600000);
+  }
+
   // ------------------------------------------------------------- websocket
   let ws = null;
   let reconnectTimer = null;
@@ -738,6 +830,7 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === 'snapshot') handleSnapshot(msg);
       else if (msg.type === 'update' && msg.user) applyUpdate(msg.user);
+      else if (msg.type === 'layer-prefs') applyServerPrefs(msg.prefs || {});
     };
     ws.onclose = function () {
       setStatus(false, '连接断开，重连中…');
@@ -749,25 +842,35 @@
   }
 
   // ------------------------------------------------------------------ boot
-  fetch('/tiles/minecraft_overworld/settings.json')
-    .then(function (r) { return r.ok ? r.json() : DEFAULT_SETTINGS; })
-    .catch(function () { return DEFAULT_SETTINGS; })
-    .then(function (data) {
-      if (data && data.spawn && data.zoom) settings = data;
-      initMap();
-      initSidebarControls();
-      renderSidebar();
-      connect();
-      loadMarkerIndex();
-      setInterval(loadMarkerIndex, 180000);
-      setInterval(renderSidebar, 15000);
-      window.__coordmap = {
-        get map() { return map; },
-        get layers() { return markerLayers; },
-        get users() { return users; },
-        toLatLng: toLatLng
-      };
-    });
+  Promise.all([
+    fetch('/tiles/minecraft_overworld/settings.json')
+      .then(function (r) { return r.ok ? r.json() : DEFAULT_SETTINGS; })
+      .catch(function () { return DEFAULT_SETTINGS; }),
+    fetch('/api/layer-prefs')
+      .then(function (r) { return r.ok ? r.json() : { prefs: {} }; })
+      .catch(function () { return { prefs: {} }; })
+  ]).then(function (results) {
+    const data = results[0];
+    const prefsDoc = results[1];
+    if (data && data.spawn && data.zoom) settings = data;
+    if (prefsDoc && prefsDoc.prefs) {
+      Object.keys(layerPrefs).forEach(function (k) { delete layerPrefs[k]; });
+      Object.keys(prefsDoc.prefs).forEach(function (k) { layerPrefs[k] = !!prefsDoc.prefs[k]; });
+    }
+    initMap();
+    initSidebarControls();
+    renderSidebar();
+    connect();
+    map.once('load', startMarkersOnce);
+    setTimeout(startMarkersOnce, 2500);
+    setInterval(renderSidebar, 15000);
+    window.__coordmap = {
+      get map() { return map; },
+      get layers() { return markerLayers; },
+      get users() { return users; },
+      toLatLng: toLatLng
+    };
+  });
 })();
 </script>
 </body>

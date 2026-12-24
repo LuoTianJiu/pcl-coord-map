@@ -16,19 +16,20 @@
 
 ## 网页地图（前端）
 
-- 瓦片：`/tiles/minecraft_overworld/{z}/{x}_{y}.png`（512px，zoom 0~3，额外放大 2 级），nginx 给 5 分钟缓存
+- 瓦片：`/tiles/minecraft_overworld/{z}/{x}_{y}.webp`（512px，zoom 0~3，额外放大 2 级）；同步时 PNG 会转成 WebP（体积约 PNG 一半），nginx 缓存 1 小时
 - 坐标换算：`toLatLng(x,z) = latLng(-z/8, x/8)`（`8 = 2^zoom.max = 8`）；瓦片 `tileSize=512`、`maxNativeZoom=3`
 - **缩放**：`zoomSnap=0.25`、`zoomDelta=0.5`、`wheelPxPerZoomLevel=160` 滚轮平滑缩放；`image-rendering: pixelated` 放大后保持像素清晰；单击地图不再误触发缩放
-- **图层**（左侧「图层」面板，勾选状态存 localStorage）：
+- **图层**（左侧「图层」面板；勾选状态自动保存到服务器 `/api/layer-prefs`，所有人/换设备打开都按保存的来，默认值沿用上游 `hide` 开关）：
   - 势力：国家名称（旋转文字，字号随缩放变化，与原始公式一致）、城市列表（核心多边形 + 城市图标）、控制核心（区块，2607 个小方块，`min_zoom=2`）
   - 战况：Forward outposts
   - 地理与资源：地形（默认关）、资源（默认关，545 个多边形）
   - 其他：出生点、世界边界
   - 多边形用 Canvas 渲染；控制核心/地形/边界不挂交互以省性能；城市/前哨站/资源悬停有 tooltip
+  - 兼容 squaremap 全部标记类型：`polygon` / `polyline` / `rectangle` / `circle` / `ellipse` / `icon` / `label`，支持 `tooltip` 与 `popup`；上游出现战区等新图层时会自动出现在「战况」分组（默认开关看上游 `hide`，被服务器保存的图层设置覆盖）
 - **性能优化**：
-  - markers 拆成 `markers/index.json` + 每层一个文件；默认可见图层打包后仅 ~67KB gzip，隐藏层（地形/资源）首次勾选时再加载；每 180s 只刷新时间戳变化的图层
-  - nginx 开启 gzip（`application/json` 等），markers 索引/图层、瓦片、图标均带缓存头；图标单独走 `/images/icon/registered/*.png`（带 1h 缓存）
-  - 去掉面板 `backdrop-filter`（避免拖动地图时每帧重算模糊）
+  - markers 拆成 `markers/index.json` + 每层一个文件；默认可见图层打包后仅 ~67KB gzip，隐藏层（地形/资源）首次勾选时再加载；**每小时**刷新一次索引，只重新拉取时间戳变化的图层
+  - 瓦片 WebP 化（单张约 39KB，原 PNG 约 77~113KB）+ 1 小时缓存；/vendor/ 由 nginx 直出并缓存 30 天；nginx gzip 覆盖 `text/javascript`（leaflet.js 144KB → 42KB）
+  - 首屏先加载瓦片，等地图 `load` 后再拉 layering 数据；去掉面板 `backdrop-filter`（避免拖动地图时每帧重算模糊）
 - 玩家数据：WebSocket `/ws` 快照 + 增量；只显示每位玩家最新位置（大点 + 名字 tooltip），不画历史轨迹；右侧玩家列表点击定位，带玩家 ID 搜索框
 - 手机端适配（`max-width: 720px`）：玩家列表改为底部抽屉，默认收起，右上角「玩家 N」按钮展开，带遮罩/关闭按钮，点玩家自动收起并定位；图层面板默认折叠；隐藏鼠标坐标条
 
@@ -38,17 +39,19 @@
 
 | 路径 | 说明 |
 |---|---|
-| `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`WS /ws` |
-| `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片、`settings.json`、`markers.json`（并拆分为 `markers/*.json`）、注册图标；ETag 增量，并发 24 路 HEAD |
-| `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.png`，约 1375 张 / 125MB）+ `markers/` + `settings.json` |
+| `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`GET/POST /api/layer-prefs`、`WS /ws`、`/api/admin/*` 管理接口（需 `X-Admin-Token`） |
+| `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片（转 WebP）、`settings.json`、`markers.json`（拆分为 `markers/*.json`）、注册图标；ETag 增量，并发 HEAD |
+| `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.webp`，约 1375 张 / ~77MB（WebP 后整包 mapdata 从 135MB 降到 77MB））+ `markers/` + `settings.json` |
 | `mapdata/images/icon/registered/` | 21 个注册图标 |
 | `data/positions.db` | SQLite 坐标历史（保留 7 天，自动清理） |
-| `venv/` | 后端 Python 虚拟环境（fastapi / uvicorn / websockets） |
+| `data/layer-prefs.json` | 网页图层勾选设置（服务器端保存，所有人共享） |
+| `data/blocked-users.json` / `data/admin-token.txt` | 被删除用户的忽略名单 / 管理接口 token（不出现在前端） |
+| `venv/` | 后端 Python 虚拟环境（fastapi / uvicorn / websockets / pillow） |
 | `deploy/` | systemd 与 nginx 配置 |
 
 - systemd：`simmc-track.service`（uvicorn `127.0.0.1:44567`，约 35MB 内存，`MemoryMax=256M`）
-- nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/tiles/`、`/images/` 直读 `mapdata/`（带缓存），其余反代 44567（WebSocket upgrade），开启 gzip
-- cron：`*/5 * * * * /usr/bin/python3 /srv/simmc-track/sync_map.py >> /var/log/simmc-track-sync.log 2>&1`（一次完整增量约 10~30s）
+- nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/tiles/`、`/images/`、`/vendor/` 直读静态文件（带缓存），其余反代 44567（WebSocket upgrade），开启 gzip（含 `text/javascript`）
+- cron：`0 * * * * /srv/simmc-track/venv/bin/python /srv/simmc-track/sync_map.py >> /var/log/simmc-track-sync.log 2>&1`（**每小时**同步一次，增量为 10~20s）
 
 常用命令：
 
@@ -64,6 +67,15 @@ curl http://127.0.0.1:44566/api/health
 ```http
 POST /api/position
 {"user_id":"luojiu","x":-1784,"y":76,"z":3801,"ts":1798101755010,"raw":"-1784,76,3801"}
+
+GET  /api/layer-prefs                 # 读取共享图层设置
+POST /api/layer-prefs {"prefs":{...}} # 保存并实时广播
+
+# 管理接口（Header: X-Admin-Token，token 在服务器 data/admin-token.txt）
+POST /api/admin/delete-user {"user_id":"xxx"}   # 删除该玩家并加入忽略名单（再上报会被忽略）
+POST /api/admin/clear-all   {"block_existing":true}  # 清空所有坐标并忽略现有 ID
+POST /api/admin/unblock-user {"user_id":"xxx"}  # 解除忽略
+GET  /api/admin/blocked
 ```
 
 ## PCL 插件
@@ -119,6 +131,8 @@ Remove-Item "D:\你的\PCL 目录\plugins\CoordTracker.dll"
 - MC 独占全屏时 GDI 截屏可能黑屏，建议窗口化 / 无边框全屏
 - PCL-Harmony 通过内部方法打补丁；PCL 升级后若方法改名/重构需重新适配（2.99.2.0、2.13.1.1 已验证加载与 OCR 自检）
 - 识别依赖区域里是干净的坐标文本；框选区域偏离坐标行会失败或得到错误数字
+- 地图瓦片 / 图层数据每小时同步一次；上游新增战区等图层最多延迟约 1 小时出现（可手动跑 `sync_map.py` 立即刷新）
+- 被删除的 ID 会进入 `data/blocked-users.json` 忽略名单，需要重新使用时调用 `/api/admin/unblock-user`
 
 ## 目录
 

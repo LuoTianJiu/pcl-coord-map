@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Mirror the SimMC squaremap tile layer (and world settings) onto this server.
 
-Run every 5 minutes from cron. Uses HTTP keep-alive + HEAD scans so unchanged
-tiles are only compared by ETag, and only changed/new tiles are downloaded.
+Run hourly from cron. Uses HTTP keep-alive + HEAD scans so unchanged tiles are
+only compared by ETag, and only changed/new tiles are downloaded. Downloaded
+PNG tiles are converted to WebP (about half the bytes) to keep the page fast.
 """
 from __future__ import annotations
 
 import fcntl
 import http.client
+import io
 import json
 import os
 import sys
@@ -15,6 +17,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+try:
+    from PIL import Image
+except Exception:  # noqa: BLE001
+    Image = None
 
 SOURCE_HOST = "texture.simpfun.cn"
 SOURCE_PORT = 44565
@@ -37,6 +44,13 @@ GRIDS = {
 }
 WORKERS = 24
 RETRIES = 3
+TILE_EXT = ".webp"
+WEBP_QUALITY = 80
+
+
+def tile_path(rel: str) -> Path:
+    # rel is the source PNG relative path, e.g. minecraft_overworld/3/12_28.png
+    return TILES_DIR / (rel[:-4] + TILE_EXT)
 
 _tls = threading.local()
 
@@ -116,19 +130,41 @@ def discover():
     return found
 
 
+def save_webp(im, dest: Path) -> int:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if im.mode not in ("RGB", "RGBA"):
+        im = im.convert("RGBA")
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    im.save(tmp, format="WEBP", quality=WEBP_QUALITY, method=6)
+    os.replace(tmp, dest)
+    return dest.stat().st_size
+
+
 def download_tile(rel: str, expected_size: int):
+    if Image is None:
+        raise RuntimeError("Pillow is required for WebP tile conversion (pip install pillow)")
     status, _, body = request("GET", "/tiles/" + rel)
     if status != 200 or not body:
         raise RuntimeError(f"GET {rel} -> HTTP {status}, {len(body)} bytes")
-    if expected_size and len(body) != expected_size:
-        # size may change between HEAD and GET; accept non-empty body but note it
-        pass
-    dest = TILES_DIR / rel
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.write_bytes(body)
-    os.replace(tmp, dest)
-    return len(body)
+    dest = tile_path(rel)
+    out_size = save_webp(Image.open(io.BytesIO(body)), dest)
+    png = TILES_DIR / rel
+    if png != dest and png.exists():
+        png.unlink()
+    return out_size
+
+
+def convert_local_tile(rel: str) -> int:
+    """One-time migration: convert an already mirrored PNG tile to WebP."""
+    if Image is None:
+        raise RuntimeError("Pillow is required for WebP tile conversion (pip install pillow)")
+    png = TILES_DIR / rel
+    dest = tile_path(rel)
+    if not png.exists():
+        return 0
+    out_size = save_webp(Image.open(png), dest)
+    png.unlink()
+    return out_size
 
 
 def sync_json(src_path: str, dest: Path) -> bool:
@@ -276,22 +312,42 @@ def main() -> int:
         log(f"discovered {len(found)} tiles")
 
         to_download = []
-        changed = 0
+        to_convert = []
         for rel, meta in found.items():
-            dest = TILES_DIR / rel
             old = old_manifest.get(rel)
-            if old is None:
-                to_download.append((rel, meta["size"], "new"))
-            elif old != meta["etag"] or not dest.exists():
-                to_download.append((rel, meta["size"], "changed"))
-
-        # 3) download new/changed tiles
+            webp = tile_path(rel)
+            png = TILES_DIR / rel
+            if old == meta["etag"]:
+                if webp.exists():
+                    continue
+                if png.exists():
+                    to_convert.append(rel)
+                    continue
+            to_download.append((rel, meta["size"]))
+        changed = 0
+        converted = 0
         total_bytes = 0
         errors = 0
+
+        # 3a) convert already mirrored PNG tiles to WebP (one-time migration)
+        if to_convert:
+            log(f"converting {len(to_convert)} existing PNG tile(s) to WebP")
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = {ex.submit(convert_local_tile, rel): rel for rel in to_convert}
+                for fut in as_completed(futs):
+                    rel = futs[fut]
+                    try:
+                        total_bytes += fut.result()
+                        converted += 1
+                    except Exception as exc:  # noqa: BLE001
+                        errors += 1
+                        log(f"WARN convert {rel}: {exc}")
+
+        # 3b) download new/changed tiles
         if to_download:
             log(f"downloading {len(to_download)} tile(s)")
             with ThreadPoolExecutor(max_workers=12) as ex:
-                futs = {ex.submit(download_tile, rel, size): (rel, size) for rel, size, _ in to_download}
+                futs = {ex.submit(download_tile, rel, size): (rel, size) for rel, size in to_download}
                 for fut in as_completed(futs):
                     rel, _ = futs[fut]
                     try:
@@ -305,18 +361,18 @@ def main() -> int:
         removed = 0
         stale = [rel for rel in old_manifest if rel not in found]
         for rel in stale:
-            p = TILES_DIR / rel
-            try:
-                if p.exists():
-                    p.unlink()
-                removed += 1
-            except Exception as exc:  # noqa: BLE001
-                log(f"WARN remove {rel}: {exc}")
+            for p in (TILES_DIR / rel, tile_path(rel)):
+                try:
+                    if p.exists():
+                        p.unlink()
+                        removed += 1
+                except Exception as exc:  # noqa: BLE001
+                    log(f"WARN remove {rel}: {exc}")
 
         # 5) save manifest (keep failed downloads out so they retry next run)
         manifest_tiles = {}
         for rel, meta in found.items():
-            if (TILES_DIR / rel).exists():
+            if tile_path(rel).exists():
                 manifest_tiles[rel] = meta["etag"]
         MANIFEST_PATH.write_text(json.dumps({
             "world": WORLD,
@@ -328,7 +384,7 @@ def main() -> int:
 
         log(
             f"done in {time.time() - started:.1f}s: tiles={len(found)} downloaded={changed} "
-            f"removed={removed} errors={errors} bytes={total_bytes / 1048576:.1f}MB"
+            f"converted={converted} removed={removed} errors={errors} bytes={total_bytes / 1048576:.1f}MB"
         )
         return 0 if errors == 0 else 1
     finally:
