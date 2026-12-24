@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import html
 import json
+from datetime import datetime, timedelta
 import os
 import sqlite3
 import time
@@ -261,6 +262,28 @@ async def heartbeat() -> None:
             await hub.broadcast({"type": "ping", "ts": now_ms()})
 
 
+CLEAR_INTERVAL_HOURS = 2
+
+
+def next_clear_time(now: Optional[datetime] = None) -> datetime:
+    base = now or datetime.now()
+    nxt = base.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    while nxt.hour % CLEAR_INTERVAL_HOURS != 0:
+        nxt += timedelta(hours=1)
+    return nxt
+
+
+async def auto_clear_loop() -> None:
+    while True:
+        nxt = next_clear_time()
+        delay = max(1.0, (nxt - datetime.now()).total_seconds())
+        print(f"[auto-clear] next clear at {nxt:%Y-%m-%d %H:%M:%S}", flush=True)
+        await asyncio.sleep(delay)
+        rows = store.clear_all()
+        await hub.broadcast({"type": "clear-all"})
+        print(f"[auto-clear] cleared {rows} position rows at {datetime.now():%Y-%m-%d %H:%M:%S}", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global layer_prefs, blocked_users, admin_token
@@ -269,10 +292,12 @@ async def lifespan(app: FastAPI):
     blocked_users = load_blocked()
     admin_token = load_admin_token()
     task = asyncio.create_task(heartbeat())
+    clear_task = asyncio.create_task(auto_clear_loop())
     try:
         yield
     finally:
         task.cancel()
+        clear_task.cancel()
 
 
 app = FastAPI(title="SimMC Coordinate Tracker", lifespan=lifespan)

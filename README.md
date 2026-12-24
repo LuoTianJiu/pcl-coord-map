@@ -51,7 +51,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`GET/POST /api/layer-prefs`、`WS /ws`、`/api/admin/*` 管理接口（需 `X-Admin-Token`） |
+| `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`GET/POST /api/layer-prefs`、`WS /ws`、`/api/admin/*` 管理接口（需 `X-Admin-Token`）；内置定时任务每 2 小时自动清空历史坐标 |
 | `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片（转 WebP）、`settings.json`、`markers.json`（拆分为 `markers/*.json`）、注册图标、原站前端静态资源（含 worker）、`warzone.json`、历史快照 `history/`、战场数据 `tactical/`；ETag 增量，并发下载 |
 | `orig-web/` | 原站前端镜像（`index.html`、`assets/`、`favicon.ico`）+ 注入的 `simmc-tracker.js`（约 360KB） |
 | `orig/simmc-tracker.js` | 仓库源码：注入原站首页的玩家追踪脚本 |
@@ -59,13 +59,14 @@
 | `mapdata/history/` | 历史快照镜像：`minecraft_overworld/index.json` + `blobs/*.json.gz`（506 个快照 / 1531 个块 / ~111MB） |
 | `mapdata/tactical/` | 战场回放数据镜像：`minecraft_overworld/index.json` + `kills/*.json` + `tracks/*.json.gz`（162 小时 / ~146MB） |
 | `mapdata/images/` | 21 个注册图标 + `clear.png`、`icon/player.png`、`icon/*-cube-smol.png`、`armor/0-20.png`、`health/0-20.png` |
-| `data/positions.db` | SQLite 坐标历史（保留 7 天，自动清理） |
+| `data/positions.db` | SQLite 坐标历史（每 2 小时自动清空一次，每 2 小时整点：00:00 / 02:00 / … / 22:00，服务器本地时间） |
 | `data/layer-prefs.json` | 网页图层勾选设置（服务器端保存，所有人共享） |
 | `data/blocked-users.json` / `data/admin-token.txt` | 被删除用户的忽略名单 / 管理接口 token（不出现在前端） |
 | `venv/` | 后端 Python 虚拟环境（fastapi / uvicorn / websockets / pillow） |
 | `deploy/` | systemd 与 nginx 配置 |
 
 - systemd：`simmc-track.service`（uvicorn `127.0.0.1:44567`，约 35MB 内存，`MemoryMax=256M`）
+- 自动清理历史 ID：后端 `auto_clear_loop` 每天偶数整点（00:00、02:00、…、22:00，CST）调用 `clear_all()` 清空数据库并广播 `clear-all`，在线客户端 1 秒内会重新上报自己的位置，离线/历史 ID 随之消失；不改动 `blocked-users.json` 忽略名单，日志记录 `[auto-clear] cleared N position rows`
 - nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/` 读 `orig-web/` 原站前端；`/tiles/`（含 `.png → .webp` 重写）、`/history/`、`/tactical/`、`/images/`、`/assets/`、`/vendor/` 直读静态文件（带缓存）；`/tiles/players.json` 反代到后端动态生成；`/api/`、`/ws` 反代 44567；`= /tracker` 返回自研追踪页；`/downloads/` 404；开启 gzip（含 `text/javascript`）
 - cron（`crontab -l`）：
   - `*/30 * * * *`：每 30 分钟同步一次
