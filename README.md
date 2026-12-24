@@ -27,7 +27,8 @@
   - 战场回放：击杀/轨迹/统计回放（时间轴、1×/10×/60× 速度）
   - 历史回溯：506 个历史快照（约 1531 个 gzip 数据块），切换到旧快照约需数秒加载数据
   - 手机端：原站自带响应式布局（底部抽屉 + 国家/图层/玩家/历史标签页 + 搜索）
-- 瓦片：`/tiles/minecraft_overworld/{z}/{x}_{y}.webp`（512px，zoom 0~3，额外放大 2 级）；同步时 PNG 会转成 WebP（体积约 PNG 一半），nginx 缓存 1 小时；原站前端请求 `.png` 时由 nginx 内部重写到 `.webp`（返回 `image/webp`）
+- 瓦片：`/tiles/minecraft_overworld/{z}/{x}_{y}.webp`（512px，zoom 0~3，额外放大 2 级）；同步时 PNG 会转成 WebP（体积约 PNG 一半）；原站前端请求 `.png` 时由 nginx 内部重写到 `.webp`（返回 `image/webp`）
+- **缓存/自动刷新**：`/tiles/`（含 `markers.json`、`warzone.json`、瓦片）、`/history/`、`/tactical/` 统一返回 `Cache-Control: no-cache`（带 ETag，浏览器每次自动用 If-None-Match 校验：未变返回 304，变了返回 200）。原站前端每 ~5 秒自动拉 `markers.json` / `warzone.json`、每 15 秒校验可见瓦片，所以服务端同步后无需手动刷新；2026-12-24 之前打开且仍停留在旧页面的客户端因旧响应带 `max-age=3600`，需 `Ctrl+F5` 强刷一次清掉旧缓存
 - 坐标换算：`toLatLng(x,z) = latLng(-z/8, x/8)`（`8 = 2^zoom.max = 8`）；瓦片 `tileSize=512`、`maxNativeZoom=3`
 - **缩放**：`zoomSnap=0.25`、`zoomDelta=0.5`、`wheelPxPerZoomLevel=160` 滚轮平滑缩放；`image-rendering: pixelated` 放大后保持像素清晰；单击地图不再误触发缩放
 - **图层**（左侧「图层」面板；勾选状态自动保存到服务器 `/api/layer-prefs`，所有人/换设备打开都按保存的来，默认值沿用上游 `hide` 开关）：
@@ -38,8 +39,8 @@
   - 多边形用 Canvas 渲染；控制核心/地形/边界不挂交互以省性能；城市/前哨站/资源悬停有 tooltip
   - 兼容 squaremap 全部标记类型：`polygon` / `polyline` / `rectangle` / `circle` / `ellipse` / `icon` / `label`，支持 `tooltip` 与 `popup`；上游出现战区等新图层时会自动出现在「战况」分组（默认开关看上游 `hide`，被服务器保存的图层设置覆盖）
 - **性能优化**：
-  - markers 拆成 `markers/index.json` + 每层一个文件；默认可见图层打包后仅 ~67KB gzip，隐藏层（地形/资源）首次勾选时再加载；**每 30 分钟**（对齐 :00/:30）刷新一次索引，**每天 20:00–21:00 每 30 秒**刷新一次（与服务器同步节奏一致），只重新拉取时间戳变化的图层
-  - 瓦片 WebP 化（单张约 39KB，原 PNG 约 77~113KB）+ 1 小时缓存；/vendor/ 由 nginx 直出并缓存 30 天；nginx gzip 覆盖 `text/javascript`（leaflet.js 144KB → 42KB）
+  - markers 拆成 `markers/index.json` + 每层一个文件；默认可见图层打包后仅 ~67KB gzip，隐藏层（地形/资源）首次勾选时再加载；**每 30 分钟**（对齐 :00/:30）刷新一次索引，**每天 20:00–21:00 每 30 秒**刷新一次（与服务器同步节奏一致），只重新拉取时间戳变化的图层（以上为 `/tracker` 自研页；首页原站前端自带每 ~5s 轮询 markers/warzone）
+  - 瓦片 WebP 化（单张约 39KB，原 PNG 约 77~113KB）；动态数据（tiles/markers/warzone/history/tactical）统一 no-cache + ETag 校验，避免浏览器缓存导致不刷新看不到最新数据；/vendor/ 与带 hash 的 /assets/ 由 nginx 直出并缓存 30 天；nginx gzip 覆盖 `text/javascript`（leaflet.js 144KB → 42KB）
   - 首屏先加载瓦片，等地图 `load` 后再拉 layering 数据；去掉面板 `backdrop-filter`（避免拖动地图时每帧重算模糊）
 - 玩家数据：WebSocket `/ws` 快照 + 增量；只显示每位玩家最新位置，地图上小球点常驻只显示名称，**点击小球**弹出的气泡才显示名称 + 坐标（实时更新）；不画历史轨迹；右侧玩家列表点击定位，带玩家 ID 搜索框
 - 手机端适配（`max-width: 720px`）：玩家列表改为底部抽屉，默认收起，右上角「玩家 N」按钮展开，带遮罩/关闭按钮，点玩家自动收起并定位；图层面板默认折叠；隐藏鼠标坐标条
