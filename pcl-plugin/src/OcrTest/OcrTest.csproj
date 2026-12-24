@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>OcrTest</AssemblyName>
+    <RootNamespace>CoordTracker</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System.Drawing" />
+    <Compile Include="..\CoordTracker\Ocr.cs" Link="Ocr.cs" />
+    <Compile Include="..\CoordTracker\Templates.cs" Link="Templates.cs" />
+  </ItemGroup>
+</Project>

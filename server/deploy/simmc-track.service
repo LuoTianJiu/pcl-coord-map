@@ -1,0 +1,17 @@
+[Unit]
+Description=SimMC coordinate tracker (FastAPI + WebSocket)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/simmc-track
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/simmc-track/venv/bin/uvicorn app:app --host 127.0.0.1 --port 44567 --log-level info
+Restart=always
+RestartSec=3
+MemoryMax=256M
+StandardOutput=append:/var/log/simmc-track.log
+StandardError=append:/var/log/simmc-track.log
+
+[Install]
+WantedBy=multi-user.target

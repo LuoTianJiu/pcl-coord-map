@@ -1,0 +1,20 @@
+# build outputs / binaries
+pcl-plugin/dist/
+pcl-plugin/loader/src/**/bin/
+pcl-plugin/loader/src/**/obj/
+pcl-plugin/src/**/bin/
+pcl-plugin/src/**/obj/
+release/
+pcl-coord-tracker-setup.zip
+server/web/downloads/
+server/data/
+*.pdb
+
+# python
+__pycache__/
+*.pyc
+
+# misc
+*.map
+.DS_Store
+Thumbs.db

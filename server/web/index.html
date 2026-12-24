@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SimMC 坐标追踪</title>
+<link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
+<style>
+  :root {
+    --bg: #0c1016;
+    --panel: rgba(18, 23, 31, 0.88);
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #e7ecf3;
+    --muted: #8b97a8;
+    --accent: #4f9cf9;
+    --ok: #37d67a;
+    --warn: #f0b13b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif; }
+  #map { position: absolute; inset: 0; background: #0f1720; }
+  .leaflet-container { background: #0f1720; font-family: inherit; }
+  .leaflet-control-attribution { display: none; }
+  .leaflet-control-zoom { border: 1px solid var(--border) !important; }
+  .leaflet-control-zoom a { background: var(--panel) !important; color: var(--text) !important;
+    border-bottom-color: var(--border) !important; }
+  .leaflet-tile { image-rendering: pixelated; }
+  .leaflet-marker-icon { image-rendering: pixelated; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+  #header {
+    position: absolute; left: 16px; top: 16px; z-index: 1000; padding: 12px 16px;
+    display: flex; align-items: center; gap: 14px; min-width: 260px;
+  }
+  #header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.3px; }
+  #status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  #status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+  #status.online .dot { background: var(--ok); box-shadow: 0 0 8px rgba(55, 214, 122, 0.8); }
+
+  #layers {
+    position: absolute; left: 16px; top: 86px; z-index: 1000; width: 196px;
+    max-height: calc(100vh - 170px); display: flex; flex-direction: column; overflow: hidden;
+  }
+  #layers .head { padding: 9px 12px; font-size: 13px; font-weight: 600;
+    border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  #layers .head button { margin-left: auto; background: none; border: none; color: var(--muted);
+    cursor: pointer; font-size: 12px; padding: 0; }
+  #layers .list { overflow-y: auto; padding: 6px 10px 10px; }
+  #layers.collapsed .list { display: none; }
+  #layers.collapsed .head { border-bottom: none; }
+  .layer-group-title { margin: 8px 0 3px; font-size: 11px; color: var(--muted); letter-spacing: 0.5px; }
+  .layer-item { display: flex; align-items: center; gap: 7px; padding: 3px 2px; font-size: 12px;
+    cursor: pointer; user-select: none; border-radius: 5px; }
+  .layer-item:hover { background: rgba(79, 156, 249, 0.10); }
+  .layer-item input { accent-color: var(--accent); margin: 0; }
+  .layer-item .swatch { width: 10px; height: 10px; border-radius: 2px; flex: none;
+    border: 1px solid rgba(255,255,255,0.35); }
+  .layer-item .swatch.empty { background: transparent; }
+
+  #sidebar {
+    position: absolute; right: 16px; top: 16px; bottom: 16px; width: 300px; z-index: 1000;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  #sidebar .head { padding: 12px 14px 10px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px; }
+  #sidebar .head b { font-size: 14px; }
+  #sidebar .head span { font-size: 12px; color: var(--muted); }
+  #sidebar .head .count { margin-left: auto; }
+  #sidebar-close { display: none; background: none; border: none; color: var(--muted);
+    font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 6px; font-family: inherit; }
+  .search-wrap { padding: 8px 10px 0; }
+  #player-search { width: 100%; height: 32px; border-radius: 8px; border: 1px solid var(--border);
+    background: rgba(255,255,255,0.06); color: var(--text); font-size: 13px; padding: 0 10px;
+    outline: none; font-family: inherit; }
+  #player-search::placeholder { color: var(--muted); }
+  #player-search:focus { border-color: rgba(79, 156, 249, 0.6); }
+  #users { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px;
+    -webkit-overflow-scrolling: touch; }
+  #players-fab { display: none; position: absolute; right: 12px; top: 12px; z-index: 1001;
+    height: 38px; padding: 0 12px; color: var(--text); font-size: 13px; font-weight: 600;
+    align-items: center; gap: 6px; border: 1px solid var(--border); cursor: pointer;
+    font-family: inherit; }
+  #players-fab .badge { background: var(--accent); color: #fff; border-radius: 9px;
+    padding: 1px 6px; font-size: 11px; min-width: 18px; text-align: center; }
+  #mask { display: none; position: absolute; inset: 0; z-index: 999; background: rgba(0, 0, 0, 0.35); }
+  .user-card { border: 1px solid var(--border); border-radius: 9px; padding: 9px 10px;
+    cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+  .user-card:hover { background: rgba(79, 156, 249, 0.10); border-color: rgba(79, 156, 249, 0.4); }
+  .user-card .row1 { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+  .user-card .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .user-card .time { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--muted); }
+  .user-card .coords { margin-top: 5px; font-size: 12px; color: var(--muted);
+    font-variant-numeric: tabular-nums; letter-spacing: 0.2px; }
+  .user-card .coords b { color: var(--text); font-weight: 500; }
+  .empty { color: var(--muted); font-size: 12px; text-align: center; padding: 26px 10px; line-height: 1.7; }
+  #cursor {
+    position: absolute; left: 16px; bottom: 16px; z-index: 1000; padding: 7px 12px;
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; display: none;
+  }
+  #cursor b { color: var(--text); font-weight: 500; }
+  .latest-label {
+    background: rgba(12, 16, 22, 0.86); border: 1px solid var(--border); color: #fff;
+    font-size: 12px; padding: 2px 6px; border-radius: 5px; white-space: nowrap;
+  }
+  .latest-label::before { display: none; }
+  .leaflet-tooltip-top.latest-label::before, .leaflet-tooltip-bottom.latest-label::before { display: none; }
+
+  /* squaremap-style labels */
+  .squaremap-label { background: none; border: none; }
+  .squaremap-label-text {
+    position: absolute; left: 0; top: 0; display: block; white-space: nowrap;
+    line-height: 1; font-weight: 500; pointer-events: none; transform-origin: center;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  }
+  /* marker tooltips */
+  .map-tooltip {
+    background: rgba(13, 18, 26, 0.96); border: 1px solid rgba(255,255,255,0.16);
+    color: #e7ecf3; font-size: 12px; line-height: 1.55; padding: 6px 9px; border-radius: 7px;
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.5); max-width: 340px;
+  }
+  .leaflet-tooltip-top.map-tooltip::before { border-top-color: rgba(13, 18, 26, 0.96); }
+  .leaflet-tooltip-bottom.map-tooltip::before { border-bottom-color: rgba(13, 18, 26, 0.96); }
+  .leaflet-tooltip-left.map-tooltip::before { border-left-color: rgba(13, 18, 26, 0.96); }
+  .leaflet-tooltip-right.map-tooltip::before { border-right-color: rgba(13, 18, 26, 0.96); }
+  .map-tooltip b { color: #fff; }
+
+  @media (max-width: 720px) {
+    #header { left: 10px; top: 10px; padding: 8px 12px; min-width: 0; gap: 8px;
+      max-width: calc(100vw - 140px); }
+    #header h1 { font-size: 14px; white-space: nowrap; }
+    #status { font-size: 11px; white-space: nowrap; }
+    #players-fab { display: inline-flex; }
+    #layers { left: 10px; top: 62px; width: 160px; max-height: 46vh; }
+    #layers .head { padding: 8px 10px; }
+    .layer-item { padding: 5px 2px; }
+    #cursor { display: none !important; }
+    #sidebar {
+      left: 0; right: 0; top: auto; bottom: 0; width: auto;
+      height: min(58vh, 430px); border-radius: 14px 14px 0 0; border-bottom: none;
+      z-index: 1002; transform: translateY(105%); transition: transform 0.22s ease;
+      padding-bottom: env(safe-area-inset-bottom, 0);
+    }
+    #sidebar.open { transform: translateY(0); }
+    #sidebar .head { padding: 10px 12px 8px; }
+    #sidebar-close { display: inline-block; }
+    #users { padding: 8px 10px 14px; }
+    .user-card { padding: 11px 12px; }
+    .leaflet-control-zoom { margin-bottom: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="header" class="panel">
+  <h1>SimMC 坐标追踪</h1>
+  <span id="status"><span class="dot"></span><span id="status-text">连接中…</span></span>
+</div>
+<button id="players-fab" class="panel" type="button">玩家 <span class="badge" id="fab-count">0</span></button>
+<div id="layers" class="panel">
+  <div class="head"><span>图层</span><button id="layers-toggle" type="button">收起</button></div>
+  <div class="list" id="layer-list"></div>
+</div>
+<div id="mask"></div>
+<div id="sidebar" class="panel">
+  <div class="head">
+    <b>玩家</b><span id="user-count" class="count">0</span>
+    <button id="sidebar-close" type="button" aria-label="收起玩家列表">✕</button>
+  </div>
+  <div class="search-wrap"><input id="player-search" type="search" placeholder="搜索玩家 ID…" autocomplete="off" spellcheck="false"></div>
+  <div id="users"><div class="empty">等待数据…<br>在 PCL 百宝箱中点击「千万别点」开始采集</div></div>
+</div>
+<div id="cursor" class="panel">地图坐标: <b id="cursor-coords">-</b></div>
+
+<script src="/vendor/leaflet/leaflet.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  const DEFAULT_SETTINGS = { spawn: { x: 6276, z: 14680 }, zoom: { def: 3, max: 3, extra: 2 } };
+  const EMPTY_TILE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+  let settings = DEFAULT_SETTINGS;
+  let scale = 1 / 8;
+  let maxZoom = 3;
+  let map = null;
+  let canvasRenderer = null;
+  let markerText = null;
+  const users = new Map();
+  const markerLayers = [];
+  const layerPrefs = loadLayerPrefs();
+  let playerFilter = '';
+  let sidebarOpen = false;
+
+  function isMobile() { return window.matchMedia('(max-width: 720px)').matches; }
+  function toLatLng(x, z) { return L.latLng(-z * scale, x * scale); }
+  function toWorld(latlng) { return { x: latlng.lng / scale, z: -latlng.lat / scale }; }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  function loadLayerPrefs() {
+    try { return JSON.parse(localStorage.getItem('simmc-coord-layer-prefs') || '{}') || {}; }
+    catch (e) { return {}; }
+  }
+  function saveLayerPrefs() {
+    try {
+      const obj = {};
+      markerLayers.forEach(function (d) { obj[d.def.id] = d.enabled; });
+      localStorage.setItem('simmc-coord-layer-prefs', JSON.stringify(obj));
+    } catch (e) {}
+  }
+
+  function hashColor(id) {
+    let h = 2166136261;
+    for (let i = 0; i < id.length; i++) {
+      h ^= id.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return 'hsl(' + (Math.abs(h) % 360) + ', 85%, 62%)';
+  }
+
+  // ---------------------------------------------------------------- map setup
+  function initMap() {
+    scale = 1 / Math.pow(2, settings.zoom.max);
+    maxZoom = settings.zoom.max;
+    const extra = settings.zoom.extra || 0;
+
+    map = L.map('map', {
+      crs: L.CRS.Simple,
+      center: toLatLng(settings.spawn.x, settings.spawn.z),
+      zoom: settings.zoom.def,
+      minZoom: 0,
+      maxZoom: maxZoom + extra,
+      zoomSnap: 0.25,
+      zoomDelta: 0.5,
+      wheelPxPerZoomLevel: 160,
+      wheelDebounceTime: 30,
+      noWrap: true,
+      attributionControl: false,
+      zoomControl: false,
+      preferCanvas: true
+    });
+    L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+    map.createPane('labels');
+    map.getPane('labels').style.zIndex = 450;
+    map.getPane('labels').style.pointerEvents = 'none';
+
+    canvasRenderer = L.canvas({ padding: 0.5 });
+
+    L.tileLayer('/tiles/minecraft_overworld/{z}/{x}_{y}.png', {
+      tileSize: 512,
+      minNativeZoom: 0,
+      maxNativeZoom: maxZoom,
+      maxZoom: maxZoom + extra,
+      noWrap: true,
+      errorTileUrl: EMPTY_TILE,
+      keepBuffer: 4,
+      updateWhenZooming: false,
+      updateWhenIdle: false
+    }).addTo(map);
+
+    const cursorBox = document.getElementById('cursor');
+    const cursorCoords = document.getElementById('cursor-coords');
+    map.on('mousemove', function (e) {
+      const w = toWorld(e.latlng);
+      cursorBox.style.display = 'block';
+      cursorCoords.textContent = Math.round(w.x) + ', ' + Math.round(w.z);
+    });
+
+    let zoomRaf = null;
+    map.on('zoomend moveend', function () {
+      if (zoomRaf) return;
+      zoomRaf = requestAnimationFrame(function () {
+        zoomRaf = null;
+        applyZoomState();
+      });
+    });
+    // also refresh label sizes while animating fractional zoom
+    map.on('zoom', function () {
+      if (zoomRaf) return;
+      zoomRaf = requestAnimationFrame(function () {
+        zoomRaf = null;
+        applyZoomState();
+      });
+    });
+
+    initLayerPanelToggle();
+  }
+
+  // ------------------------------------------------------------ player markers
+  function ensureUser(userId) {
+    if (users.has(userId)) return users.get(userId);
+    const color = hashColor(userId);
+    const halo = L.circleMarker(toLatLng(0, 0), {
+      radius: 11, color: color, weight: 1, opacity: 0.55, fill: false, interactive: false
+    });
+    const marker = L.circleMarker(toLatLng(0, 0), {
+      radius: 6.5, color: '#ffffff', weight: 2, fillColor: color, fillOpacity: 1, pane: 'markerPane'
+    });
+    const tooltip = L.tooltip({ permanent: true, direction: 'top', offset: [0, -8], className: 'latest-label' });
+    marker.bindTooltip(tooltip);
+    const entry = { color: color, marker: marker, halo: halo, tooltip: tooltip, latest: null };
+    users.set(userId, entry);
+    return entry;
+  }
+
+  function fmtTime(ts) {
+    const diff = Date.now() - ts;
+    if (diff < 5000) return '刚刚';
+    if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前';
+    if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+    return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  function applyUpdate(item, opts) {
+    const entry = ensureUser(item.user_id);
+    entry.latest = item;
+    const ll = toLatLng(item.x, item.z);
+    if (!map.hasLayer(entry.marker)) { entry.marker.addTo(map); entry.halo.addTo(map); }
+    entry.marker.setLatLng(ll);
+    entry.halo.setLatLng(ll);
+    const yText = (item.y === null || item.y === undefined) ? '' : ', ' + item.y;
+    entry.tooltip.setLatLng(ll);
+    entry.tooltip.setContent(item.user_id + '  ' + item.x + yText + ', ' + item.z);
+    renderSidebar();
+  }
+
+  function focusUser(userId) {
+    const entry = users.get(userId);
+    if (!entry || !entry.latest) return;
+    map.setView(toLatLng(entry.latest.x, entry.latest.z), Math.max(maxZoom, map.getZoom()), { animate: true });
+    if (isMobile()) setSidebarOpen(false);
+  }
+
+  function setSidebarOpen(open) {
+    sidebarOpen = !!open;
+    const sidebar = document.getElementById('sidebar');
+    const mask = document.getElementById('mask');
+    if (sidebar) sidebar.classList.toggle('open', sidebarOpen);
+    if (mask) mask.style.display = sidebarOpen ? 'block' : 'none';
+  }
+
+  function initSidebarControls() {
+    const fab = document.getElementById('players-fab');
+    const close = document.getElementById('sidebar-close');
+    const mask = document.getElementById('mask');
+    const search = document.getElementById('player-search');
+    if (fab) fab.addEventListener('click', function () { setSidebarOpen(!sidebarOpen); });
+    if (close) close.addEventListener('click', function () { setSidebarOpen(false); });
+    if (mask) mask.addEventListener('click', function () { setSidebarOpen(false); });
+    if (search) search.addEventListener('input', function () {
+      playerFilter = (search.value || '').trim().toLowerCase();
+      renderSidebar();
+    });
+    window.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && sidebarOpen) setSidebarOpen(false);
+    });
+    window.addEventListener('resize', function () {
+      if (!isMobile() && sidebarOpen) setSidebarOpen(false);
+    });
+  }
+
+  function renderSidebar() {
+    const container = document.getElementById('users');
+    const count = document.getElementById('user-count');
+    const fabCount = document.getElementById('fab-count');
+    const total = users.size;
+    if (fabCount) fabCount.textContent = String(total);
+    if (total === 0) {
+      if (count) count.textContent = '0 位';
+      container.innerHTML = '<div class="empty">等待数据…<br>在 PCL 百宝箱中点击「千万别点」开始采集</div>';
+      return;
+    }
+    const ordered = Array.from(users.entries()).sort(function (a, b) {
+      const ta = a[1].latest ? a[1].latest.ts : 0;
+      const tb = b[1].latest ? b[1].latest.ts : 0;
+      return tb - ta;
+    }).filter(function (pair) {
+      if (!playerFilter) return true;
+      return String(pair[0]).toLowerCase().indexOf(playerFilter) >= 0;
+    });
+    if (count) count.textContent = playerFilter ? (ordered.length + ' / ' + total + ' 位') : (total + ' 位');
+    if (ordered.length === 0) {
+      container.innerHTML = '<div class="empty">没有匹配的玩家<br>试试其他关键词或清空搜索</div>';
+      return;
+    }
+    container.innerHTML = '';
+    ordered.forEach(function (pair) {
+      const userId = pair[0], entry = pair[1], item = entry.latest;
+      if (!item) return;
+      const card = document.createElement('div');
+      card.className = 'user-card';
+      card.title = '点击定位到 ' + userId;
+      const row1 = document.createElement('div');
+      row1.className = 'row1';
+      const sw = document.createElement('span');
+      sw.className = 'swatch';
+      sw.style.background = entry.color;
+      const name = document.createElement('span');
+      name.textContent = userId;
+      const time = document.createElement('span');
+      time.className = 'time';
+      time.textContent = fmtTime(item.ts);
+      row1.appendChild(sw); row1.appendChild(name); row1.appendChild(time);
+      const coords = document.createElement('div');
+      coords.className = 'coords';
+      coords.innerHTML = 'X <b>' + item.x + '</b>' + (item.y === null || item.y === undefined ? '' : ' · Y <b>' + item.y + '</b>') + ' · Z <b>' + item.z + '</b>';
+      card.appendChild(row1);
+      card.appendChild(coords);
+      card.addEventListener('click', function () { focusUser(userId); });
+      container.appendChild(card);
+    });
+  }
+
+  function handleSnapshot(msg) {
+    users.forEach(function (entry) {
+      if (map.hasLayer(entry.marker)) map.removeLayer(entry.marker);
+      if (map.hasLayer(entry.halo)) map.removeLayer(entry.halo);
+    });
+    users.clear();
+    (msg.latest || []).forEach(function (item) { applyUpdate(item); });
+    renderSidebar();
+  }
+
+  // ----------------------------------------------------------- marker layers
+  function layerSwatch(def) {
+    const legend = (def.legend || [])[0];
+    const sw = document.createElement('span');
+    sw.className = 'swatch';
+    if (legend && legend.fill) sw.style.background = legend.fill;
+    else if (legend && legend.stroke) { sw.style.borderColor = legend.stroke; sw.classList.add('empty'); }
+    else sw.classList.add('empty');
+    return sw;
+  }
+
+  function buildLayerPanel() {
+    const list = document.getElementById('layer-list');
+    list.innerHTML = '';
+    const groups = new Map();
+    markerLayers.forEach(function (desc) {
+      const g = desc.def.group || '其他';
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(desc);
+    });
+    groups.forEach(function (items, gname) {
+      const title = document.createElement('div');
+      title.className = 'layer-group-title';
+      title.textContent = gname;
+      list.appendChild(title);
+      items.sort(function (a, b) { return (a.def.order || 0) - (b.def.order || 0); });
+      items.forEach(function (desc) {
+        const item = document.createElement('label');
+        item.className = 'layer-item';
+        item.title = desc.def.name;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = desc.enabled;
+        cb.addEventListener('change', function () {
+          desc.enabled = cb.checked;
+          saveLayerPrefs();
+          if (desc.enabled) {
+            if (!desc.built && !desc.loading) loadLayerData(desc, false);
+            else { syncLayerVisibility(); applyZoomState(); }
+          } else {
+            syncLayerVisibility();
+          }
+        });
+        item.appendChild(cb);
+        item.appendChild(layerSwatch(desc.def));
+        const txt = document.createElement('span');
+        txt.textContent = desc.def.name;
+        item.appendChild(txt);
+        list.appendChild(item);
+      });
+    });
+  }
+
+  function toLatLngs(points) {
+    // points: [polygon][ring][{x,z}]
+    return points.map(function (poly) {
+      return poly.map(function (ring) {
+        return ring.map(function (p) { return toLatLng(p.x, p.z); });
+      });
+    });
+  }
+
+  function buildLabel(desc, m) {
+    const span = document.createElement('span');
+    span.className = 'squaremap-label-text';
+    span.textContent = m.text || '';
+    span.style.color = m.fillColor || '#ffffff';
+    const oc = m.color || '#1a1a1a';
+    span.style.textShadow = [
+      '0.045em 0 0 ' + oc, '-0.045em 0 0 ' + oc, '0 0.045em 0 ' + oc, '0 -0.045em 0 ' + oc,
+      '0.035em 0.035em 0 ' + oc, '-0.035em 0.035em 0 ' + oc,
+      '0.035em -0.035em 0 ' + oc, '-0.035em -0.035em 0 ' + oc
+    ].join(', ');
+    span.style.transform = 'translate(-50%, -50%) rotate(' + (m.angle || 0) + 'deg)';
+    const icon = L.divIcon({ className: 'squaremap-label', html: span, iconSize: null });
+    const marker = L.marker(toLatLng(m.center.x, m.center.z), {
+      icon: icon, pane: 'labels', interactive: false, keyboard: false
+    });
+    desc.labels.push({ span: span, m: m });
+    return marker;
+  }
+
+  function buildLayer(desc) {
+    const def = desc.def;
+    const markers = def.markers || [];
+    const group = L.layerGroup();
+    const isHeavy = def.id === 'warzone_control_cores' || def.id === 'warzone_terrain' || def.id === 'squaremap-worldborder';
+    desc.labels = [];
+    desc.icons = [];
+    desc.iconFactor = 1;
+
+    for (let mi = 0; mi < markers.length; mi++) {
+      const m = markers[mi];
+      if (m.type === 'polygon') {
+        const opts = {
+          color: m.color || '#ffffff',
+          weight: m.weight == null ? 1 : m.weight,
+          opacity: m.opacity == null ? 1 : m.opacity,
+          fillColor: m.fillColor || m.color || '#808080',
+          fillOpacity: m.fillOpacity == null ? 0.5 : m.fillOpacity,
+          renderer: canvasRenderer,
+          lineJoin: 'round',
+          interactive: !isHeavy
+        };
+        const poly = L.polygon(toLatLngs(m.points), opts);
+        if (!isHeavy && m.tooltip) {
+          poly.bindTooltip(m.tooltip, { sticky: true, direction: 'top', opacity: 1, className: 'map-tooltip', maxWidth: 340 });
+        }
+        poly.addTo(group);
+      } else if (m.type === 'polyline') {
+        const pts = (m.points || []).map(function (p) { return toLatLng(p.x, p.z); });
+        L.polyline(pts, {
+          color: m.color || '#ff0000', weight: m.weight == null ? 1 : m.weight,
+          opacity: 0.6, interactive: false, renderer: canvasRenderer
+        }).addTo(group);
+      } else if (m.type === 'label') {
+        buildLabel(desc, m).addTo(group);
+      } else if (m.type === 'icon') {
+        const size = m.size || { x: 16, z: 16 };
+        const anchor = m.anchor || { x: size.x / 2, z: size.z / 2 };
+        const base = {
+          iconUrl: '/images/icon/registered/' + m.icon + '.png',
+          iconSize: [size.x, size.z],
+          iconAnchor: [anchor.x, anchor.z],
+          tooltipAnchor: [0, -(size.z / 2 + 4)]
+        };
+        const marker = L.marker(toLatLng(m.point.x, m.point.z), { icon: L.icon(base), keyboard: false });
+        if (m.tooltip) {
+          marker.bindTooltip(m.tooltip, { direction: 'top', opacity: 1, className: 'map-tooltip', maxWidth: 320 });
+        }
+        if (def.icon_scale) desc.icons.push({ marker: marker, base: base });
+        marker.addTo(group);
+      }
+    }
+
+    desc.group = group;
+    desc.built = true;
+    desc.builtTimestamp = def.timestamp;
+  }
+
+  function makeDesc(meta) {
+    const pref = Object.prototype.hasOwnProperty.call(layerPrefs, meta.id) ? !!layerPrefs[meta.id] : !meta.hide;
+    return {
+      def: meta, enabled: pref, built: false, loading: false, group: null,
+      labels: [], icons: [], iconFactor: 1, defDirty: false
+    };
+  }
+
+  function applyMarkerIndex(index) {
+    if (!map) return;
+    const defs = (index || []).filter(function (l) { return l && l.count > 0; });
+    const existing = new Map();
+    markerLayers.forEach(function (d) { existing.set(d.def.id, d); });
+    const next = [];
+    defs.forEach(function (meta) {
+      let desc = existing.get(meta.id);
+      if (desc) {
+        const changed = desc.def.timestamp !== meta.timestamp || desc.def.count !== meta.count;
+        desc.def = meta;
+        if (changed) desc.defDirty = true;
+        existing.delete(meta.id);
+        next.push(desc);
+      } else {
+        next.push(makeDesc(meta));
+      }
+    });
+    existing.forEach(function (desc) {
+      if (desc.group && map.hasLayer(desc.group)) map.removeLayer(desc.group);
+    });
+    markerLayers.length = 0;
+    next.forEach(function (d) { markerLayers.push(d); });
+    buildLayerPanel();
+
+    // refresh layers whose timestamp changed and that are already on the map
+    markerLayers.forEach(function (desc) {
+      if (desc.defDirty) {
+        desc.defDirty = false;
+        if (desc.built) loadLayerData(desc, true);
+      }
+    });
+
+    const toLoad = markerLayers.filter(function (d) { return d.enabled && !d.built && !d.loading; });
+    if (toLoad.length) {
+      Promise.all(toLoad.map(function (d) { return loadLayerData(d, false); })).then(function () {
+        syncLayerVisibility();
+        applyZoomState();
+      });
+    } else {
+      syncLayerVisibility();
+      applyZoomState();
+    }
+  }
+
+  function fetchJson(url) {
+    return fetch(url, { cache: 'no-cache' }).then(function (r) {
+      if (!r.ok) throw new Error(url + ' -> HTTP ' + r.status);
+      return r.json();
+    });
+  }
+
+  function loadLayerData(desc, rebuild) {
+    if (desc.loading) return Promise.resolve();
+    desc.loading = true;
+    const url = '/tiles/minecraft_overworld/markers/' + encodeURIComponent(desc.def.id) + '.json';
+    return fetchJson(url).then(function (markers) {
+      if (rebuild && desc.group && map.hasLayer(desc.group)) map.removeLayer(desc.group);
+      desc.def.markers = markers;
+      buildLayer(desc);
+      desc.loading = false;
+      syncLayerVisibility();
+      applyZoomState();
+    }).catch(function (err) {
+      desc.loading = false;
+      console.warn('marker layer failed:', desc.def.id, err);
+    });
+  }
+
+  function syncLayerVisibility() {
+    if (!map) return;
+    const zoom = map.getZoom();
+    markerLayers.forEach(function (desc) {
+      if (!desc.built) return;
+      const want = desc.enabled && zoom >= (desc.def.min_zoom || 0);
+      const has = map.hasLayer(desc.group);
+      if (want && !has) map.addLayer(desc.group);
+      else if (!want && has) map.removeLayer(desc.group);
+    });
+  }
+
+  function applyZoomState() {
+    if (!map) return;
+    const zoom = map.getZoom();
+    const zscale = Math.pow(2, zoom - maxZoom);
+    syncLayerVisibility();
+
+    markerLayers.forEach(function (desc) {
+      if (!desc.built || !map.hasLayer(desc.group)) return;
+      for (let i = 0; i < desc.labels.length; i++) {
+        const lab = desc.labels[i];
+        const m = lab.m;
+        const text = m.text || '';
+        const base = Math.min(m.size || 12, (m.width || 9999) / (text.length + 0.24));
+        const fontPx = base * zscale;
+        if (fontPx < 7) {
+          if (lab.span.style.display !== 'none') lab.span.style.display = 'none';
+        } else {
+          if (lab.span.style.display === 'none') lab.span.style.display = '';
+          lab.span.style.fontSize = fontPx.toFixed(1) + 'px';
+        }
+      }
+      if (desc.icons.length && desc.def.icon_scale) {
+        const lo = desc.def.icon_scale.min || 1;
+        const hi = desc.def.icon_scale.max || 4;
+        const factor = clamp(zscale, lo, hi);
+        if (factor !== desc.iconFactor) {
+          desc.iconFactor = factor;
+          for (let i = 0; i < desc.icons.length; i++) {
+            const ent = desc.icons[i];
+            const b = ent.base;
+            ent.marker.setIcon(L.icon({
+              iconUrl: b.iconUrl,
+              iconSize: [b.iconSize[0] * factor, b.iconSize[1] * factor],
+              iconAnchor: [b.iconAnchor[0] * factor, b.iconAnchor[1] * factor],
+              tooltipAnchor: [b.tooltipAnchor[0] * factor, b.tooltipAnchor[1] * factor]
+            }));
+          }
+        }
+      }
+    });
+  }
+
+  function initLayerPanelToggle() {
+    const panel = document.getElementById('layers');
+    const btn = document.getElementById('layers-toggle');
+    const saved = localStorage.getItem('simmc-coord-layers-collapsed');
+    const collapsed = saved === '1' || (saved === null && isMobile());
+    if (collapsed) { panel.classList.add('collapsed'); btn.textContent = '展开'; }
+    btn.addEventListener('click', function () {
+      const collapsed = panel.classList.toggle('collapsed');
+      btn.textContent = collapsed ? '展开' : '收起';
+      try { localStorage.setItem('simmc-coord-layers-collapsed', collapsed ? '1' : '0'); } catch (e) {}
+    });
+  }
+
+  let markerLoading = false;
+  function loadMarkerIndex() {
+    if (markerLoading || !map) return;
+    markerLoading = true;
+    fetchJson('/tiles/minecraft_overworld/markers/index.json')
+      .then(function (index) { markerLoading = false; applyMarkerIndex(index); })
+      .catch(function (err) { markerLoading = false; console.warn('markers index failed:', err); });
+  }
+
+  // ------------------------------------------------------------- websocket
+  let ws = null;
+  let reconnectTimer = null;
+  let retry = 0;
+
+  function setStatus(online, text) {
+    const el = document.getElementById('status');
+    el.classList.toggle('online', online);
+    document.getElementById('status-text').textContent = text;
+  }
+
+  function connect() {
+    if (ws) { try { ws.close(); } catch (e) {} }
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.onopen = function () { retry = 0; setStatus(true, '实时连接'); };
+    ws.onmessage = function (ev) {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === 'snapshot') handleSnapshot(msg);
+      else if (msg.type === 'update' && msg.user) applyUpdate(msg.user);
+    };
+    ws.onclose = function () {
+      setStatus(false, '连接断开，重连中…');
+      retry = Math.min(retry + 1, 5);
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(connect, Math.min(1000 * Math.pow(2, retry), 10000));
+    };
+    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+  }
+
+  // ------------------------------------------------------------------ boot
+  fetch('/tiles/minecraft_overworld/settings.json')
+    .then(function (r) { return r.ok ? r.json() : DEFAULT_SETTINGS; })
+    .catch(function () { return DEFAULT_SETTINGS; })
+    .then(function (data) {
+      if (data && data.spawn && data.zoom) settings = data;
+      initMap();
+      initSidebarControls();
+      renderSidebar();
+      connect();
+      loadMarkerIndex();
+      setInterval(loadMarkerIndex, 180000);
+      setInterval(renderSidebar, 15000);
+      window.__coordmap = {
+        get map() { return map; },
+        get layers() { return markerLayers; },
+        get users() { return users; },
+        toLatLng: toLatLng
+      };
+    });
+})();
+</script>
+</body>
+</html>
