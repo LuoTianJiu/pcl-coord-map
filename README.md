@@ -97,6 +97,22 @@ GET  /api/admin/blocked
 3. 点「千万别点」→ 开始采集（按钮变「千万别点 · 采集中」）；再点一次或关闭 PCL 停止。
 4. 打开网页看玩家列表与地图上的点。
 
+配置文件（`<PCL目录>\PCL\PCL\coord-track.json`）：
+
+```json
+{
+  "active": "默认配置",
+  "server": "http://120.46.205.192:44566",
+  "capture_interval_ms": 1000,
+  "profiles": [
+    {"name": "默认配置", "user_id": "luojiu",
+     "region": {"x": 1609, "y": 391, "w": 126, "h": 31}}
+  ]
+}
+```
+
+- `capture_interval_ms`：截图 + OCR + 上报间隔（毫秒），默认 `1000`（1 秒），范围 `100`~`60000`（超出自动夹到边界，缺失/0 按 1000 处理）。运行中改这个字段保存后约 1 秒内自动生效，无需重启 PCL（日志记录 `capture interval changed to ...ms`）；单次 OCR/上传超过间隔时顺延，不叠加。
+
 识别说明：
 
 - 模板匹配 MC 默认字体（1.21.8 `ascii.png`）与 Unicode 字体（GNU Unifont 16）的 `0-9`；`-`、`,` 用几何形状+基线位置判定；支持 GUI 缩放 1~4 倍
