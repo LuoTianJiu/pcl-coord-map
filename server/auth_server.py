@@ -35,7 +35,7 @@ SESSION_DAYS = 30
 PBKDF2_ITERATIONS = 260_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-DRAW_KINDS = ("arrow", "line", "freehand", "emoji", "parcel")
+DRAW_KINDS = ("arrow", "line", "freehand", "emoji", "parcel", "text", "rect")
 ROLE_PRESETS = {
     "guest": {"can_view_coords": 0, "can_draw": 0, "can_manage": 0},
     "member": {"can_view_coords": 1, "can_draw": 1, "can_manage": 0},
@@ -89,7 +89,7 @@ SCHEMA_STATEMENTS = [
         id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         user_id INT UNSIGNED DEFAULT NULL,
         username VARCHAR(32) NOT NULL,
-        kind ENUM('arrow', 'line', 'freehand', 'emoji', 'parcel') NOT NULL,
+        kind ENUM('arrow', 'line', 'freehand', 'emoji', 'parcel', 'text', 'rect') NOT NULL,
         color CHAR(7) NOT NULL DEFAULT '#e53935',
         width TINYINT UNSIGNED NOT NULL DEFAULT 4,
         emoji VARCHAR(16) DEFAULT NULL,
@@ -204,8 +204,9 @@ def ensure_schema() -> None:
             cur.execute("INSERT IGNORE INTO settings(k, v) VALUES ('registration_enabled', '1')")
             cur.execute("SHOW COLUMNS FROM drawings LIKE 'kind'")
             kind_col = cur.fetchone()
-            if kind_col and "parcel" not in str(kind_col.get("Type") or ""):
-                cur.execute("ALTER TABLE drawings MODIFY COLUMN kind ENUM('arrow','line','freehand','emoji','parcel') NOT NULL")
+            ktype = str(kind_col.get("Type") or "") if kind_col else ""
+            if ktype and ("text" not in ktype or "rect" not in ktype):
+                cur.execute("ALTER TABLE drawings MODIFY COLUMN kind ENUM('arrow','line','freehand','emoji','parcel','text','rect') NOT NULL")
         conn.commit()
     finally:
         conn.close()
@@ -735,6 +736,28 @@ def validate_drawing(payload: Any) -> tuple[Optional[dict], Optional[str]]:
             "territory_name": t_name if mode == "territory" else "",
         }
         return {"kind": kind, "color": color, "width": width, "emoji": None, "size": None, "geometry": geometry}, None
+    if kind == "text":
+        text = payload.get("text")
+        if not isinstance(text, str):
+            return None, "缺少文字内容"
+        text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not text or len(text) > 200 or any((ord(ch) < 32 and ch != "\n") for ch in text):
+            return None, "文字内容无效（1-200 字符）"
+        point = payload.get("point")
+        if not isinstance(point, (list, tuple)) or len(point) != 2 or not all(_finite_number(v) for v in point):
+            return None, "文字位置无效"
+        try:
+            font_size = int(payload.get("font_size", 20))
+        except Exception:  # noqa: BLE001
+            return None, "字号错误"
+        if font_size < 10 or font_size > 96:
+            return None, "字号需在 10-96 之间"
+        geometry = {
+            "point": [round(float(point[0]), 4), round(float(point[1]), 4)],
+            "text": text,
+            "font_size": font_size,
+        }
+        return {"kind": kind, "color": color, "width": width, "emoji": None, "size": None, "geometry": geometry}, None
     if kind == "emoji":
         emoji = payload.get("emoji")
         if not isinstance(emoji, str):
@@ -756,7 +779,7 @@ def validate_drawing(payload: Any) -> tuple[Optional[dict], Optional[str]]:
     points = payload.get("points")
     if not isinstance(points, (list, tuple)):
         return None, "缺少坐标点"
-    max_points = 2 if kind == "arrow" else 2000
+    max_points = 2 if kind in ("arrow", "rect") else 2000
     if len(points) < 2 or len(points) > max_points:
         return None, f"坐标点数量需在 2-{max_points} 之间"
     clean_points = []
@@ -764,6 +787,10 @@ def validate_drawing(payload: Any) -> tuple[Optional[dict], Optional[str]]:
         if not isinstance(item, (list, tuple)) or len(item) != 2 or not all(_finite_number(v) for v in item):
             return None, "坐标点格式错误"
         clean_points.append([round(float(item[0]), 4), round(float(item[1]), 4)])
+    if kind == "rect":
+        a, b = clean_points
+        if abs(a[0] - b[0]) < 1e-6 or abs(a[1] - b[1]) < 1e-6:
+            return None, "矩形太小"
     geometry = {"points": clean_points}
     return {"kind": kind, "color": color, "width": width, "emoji": None, "size": None, "geometry": geometry}, None
 

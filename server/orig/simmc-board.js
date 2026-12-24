@@ -3,8 +3,8 @@
   'use strict';
 
   var ROLE_LABEL = { guest: '游客', member: '成员', admin: '管理员' };
-  var KIND_LABEL = { arrow: '箭头', line: '路线', freehand: '自由绘制', emoji: '表情', parcel: '地块' };
-  var KIND_ICON = { arrow: '➤', line: '〰', freehand: '✏️', emoji: '🙂', parcel: '▦' };
+  var KIND_LABEL = { arrow: '箭头', line: '路线', freehand: '自由绘制', rect: '矩形', text: '文字', emoji: '表情', parcel: '地块' };
+  var KIND_ICON = { arrow: '➤', line: '〰', freehand: '✏️', rect: '▭', text: 'T', emoji: '🙂', parcel: '▦' };
   var COLORS = ['#e53935', '#fb8c00', '#fdd835', '#43a047', '#00acc1', '#1e88e5', '#8e24aa', '#ffffff', '#111111'];
   var EMOJIS = ['🚩', '⚔️', '🛡️', '🏹', '🔥', '💀', '⭐', '👑', '🏰', '⚠️', '🎯', '🐎', '💰', '⛺', '🚢', '🚀'];
 
@@ -23,12 +23,16 @@
   var currentWidth = 4;
   var currentEmoji = '🚩';
   var emojiSize = 32;
-  var snapEnabled = true;
+  var snapEnabled = false;
   var parcelMode = 'territory';
   var parcelData = null;
   var parcelPromise = null;
   var hoverGroup = null;
   var hoverInfo = null;
+  var fontSize = 20;
+  var pointerAction = null;
+  var lineGuide = null;
+  var textEditor = null;
   var els = {};
 
   var CSS = [
@@ -45,7 +49,7 @@
     '.sb-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 11px;background:rgba(255,255,255,.045);cursor:pointer;user-select:none;font-weight:700;letter-spacing:.03em}',
     '.sb-head .sb-arrow{color:#9fb0c2;font-size:11px;font-weight:400}',
     '.sb-body{padding:10px 11px 12px;max-height:calc(100vh - 170px);overflow:auto}',
-    '.sb-tools{display:grid;grid-template-columns:repeat(5,1fr);gap:5px;margin-bottom:9px}',
+    '.sb-tools{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:9px}',
     '.sb-tools button{appearance:none;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);color:#dce5ee;border-radius:8px;padding:7px 2px;font:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}',
     '.sb-tools button:hover{background:rgba(255,255,255,.11)}',
     '.sb-tools button.active{background:#d9b36c;border-color:#d9b36c;color:#24180a;font-weight:700}',
@@ -102,6 +106,10 @@
     '.sb-emoji-icon{background:none!important;border:none!important}',
     '.sb-arrow-icon{background:none!important;border:none!important}',
     '.leaflet-container.sb-cursor-crosshair{cursor:crosshair!important}',
+    '.leaflet-container.sb-cursor-text{cursor:text!important}',
+    '.sb-text-input{position:fixed;z-index:1350;min-width:140px;max-width:70vw;background:rgba(15,19,25,.88);border:1px solid rgba(255,255,255,.4);border-radius:6px;padding:2px 6px;outline:none;font-weight:700;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5);transform:translate(-2px,-50%)}',
+    '.sb-text-icon{background:none!important;border:none!important}',
+    '.sb-text-icon span{display:block;white-space:pre;font-weight:700;line-height:1.25;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;text-shadow:0 1px 2px rgba(0,0,0,.9),0 0 4px rgba(0,0,0,.75)}',
     '.sb-log-action-create{color:#8ee0ab}',
     '.sb-log-action-delete{color:#ff9a93}',
     '.sb-admin-note{font-size:11.5px;color:#a8b8c8;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:7px 9px;margin-bottom:9px;line-height:1.55}',
@@ -211,7 +219,36 @@
     previewLayers = [];
   }
 
+  function removeLineGuide() {
+    if (lineGuide) {
+      if (map && map.hasLayer(lineGuide)) map.removeLayer(lineGuide);
+      lineGuide = null;
+    }
+  }
+
+  function rotateArrowElement(el, deg) {
+    if (!el) return;
+    var svg = el.querySelector('svg');
+    if (svg) svg.style.transform = 'rotate(' + deg.toFixed(1) + 'deg)';
+  }
+
+  function clearPointerAction() {
+    if (!pointerAction) return;
+    var pa = pointerAction;
+    pointerAction = null;
+    try { map.getContainer().releasePointerCapture(pa.pointerId); } catch (e) {}
+    if (pa.head && map.hasLayer(pa.head)) map.removeLayer(pa.head);
+    map.dragging.enable();
+  }
+
+  function closeTextEditor(save) {
+    if (textEditor && textEditor.finish) textEditor.finish(!!save);
+  }
+
   function clearDraft() {
+    clearPointerAction();
+    removeLineGuide();
+    closeTextEditor(false);
     draft = [];
     strokeActive = false;
     clearPreview();
@@ -408,6 +445,32 @@
         }
         return;
       }
+      if (d.kind === 'rect') {
+        var rpts = latLngs(g.points || []);
+        if (rpts.length >= 2) {
+          var bnd = L.latLngBounds(rpts[0], rpts[1]);
+          boardGroup.addLayer(L.rectangle(bnd, {
+            pane: 'simmcBoardPane', color: d.color || '#e53935',
+            weight: Math.max(1, Math.min(16, Number(d.width) || 4)), opacity: 0.9,
+            fillColor: d.color || '#e53935', fillOpacity: 0.16, interactive: false
+          }));
+          d._focus = bnd;
+        }
+        return;
+      }
+      if (d.kind === 'text') {
+        var tpt = g.point || [0, 0];
+        var tsize = Math.max(10, Math.min(96, Number(g.font_size) || 20));
+        var tcolor = d.color || '#ffffff';
+        if (!/^#[0-9a-fA-F]{6}$/.test(tcolor)) tcolor = '#ffffff';
+        var html = '<span style="color:' + tcolor + ';font-size:' + tsize + 'px">' + esc(g.text || '').replace(/\n/g, '<br>') + '</span>';
+        boardGroup.addLayer(L.marker([tpt[0], tpt[1]], {
+          pane: 'simmcBoardPane', interactive: false,
+          icon: L.divIcon({ className: 'sb-text-icon', html: html, iconSize: null, iconAnchor: [0, tsize * 0.6] })
+        }));
+        d._focus = [tpt[0], tpt[1]];
+        return;
+      }
       if (d.kind === 'emoji') {
         var pt = g.point || [0, 0];
         var size = Math.max(12, Math.min(96, Number(d.size) || 32));
@@ -493,10 +556,13 @@
       }
       item.addEventListener('click', function () {
         if (!d._focus) return;
-        if (d._focus.length === 1) {
-          map.setView(d._focus[0], Math.max(map.getZoom(), 3));
-        } else {
-          map.fitBounds(L.latLngBounds(d._focus), { padding: [80, 80], maxZoom: 4 });
+        if (typeof d._focus[0] === 'number') {
+          map.setView([d._focus[0], d._focus[1]], Math.max(map.getZoom(), 3));
+        } else if (d._focus instanceof L.LatLngBounds) {
+          map.fitBounds(d._focus, { padding: [80, 80], maxZoom: 4 });
+        } else if (Array.isArray(d._focus) && d._focus.length) {
+          if (d._focus.length === 1) map.setView(d._focus[0], Math.max(map.getZoom(), 3));
+          else map.fitBounds(L.latLngBounds(d._focus), { padding: [80, 80], maxZoom: 4 });
         }
       });
       els.list.appendChild(item);
@@ -537,22 +603,26 @@
     if (!els.hint) return;
     if (!isMember()) { els.hint.textContent = ''; els.hint.hidden = true; return; }
     var text = '';
-    if (tool === 'arrow') text = draft.length ? '点击终点完成箭头（按 Esc 取消）' : '点击起点，再点击终点绘制箭头';
-    else if (tool === 'line') text = draft.length ? ('已选 ' + draft.length + ' 个点：双击地图或点「完成」结束（Esc 取消）') : '依次点击地图添加路线节点';
-    else if (tool === 'freehand') text = '按住鼠标左键在地图上拖动自由绘制（松开结束，Esc 取消）';
+    if (tool === 'arrow') text = '按住鼠标左键从起点拖到终点绘制箭头（松开完成，Esc 取消）';
+    else if (tool === 'line') text = draft.length ? ('已选 ' + draft.length + ' 个点：双击 / Enter / 点「完成」结束（Esc 取消）') : '依次点击地图添加路线节点';
+    else if (tool === 'freehand') text = '按住鼠标左键拖动自由绘制（松开完成，Esc 取消）';
+    else if (tool === 'rect') text = '按住鼠标左键拖动绘制矩形（松开完成，Esc 取消）';
+    else if (tool === 'text') text = '点击地图输入文字，回车确认，Esc 取消（可调字号和颜色）';
     else if (tool === 'emoji') text = '选择表情后，点击地图放置（可连续放置多个）';
     else if (tool === 'parcel') text = parcelMode === 'territory' ? '点击已有地块：按领土边界整块填充（无领土时填充当前 16×16 区块）；按住 Shift 可填充单个区块' : '点击地图：填充当前 16×16 区块';
     els.hint.textContent = text;
     els.hint.hidden = !text;
     if (els.parcelRow) els.parcelRow.style.display = tool === 'parcel' ? 'flex' : 'none';
-    if (els.actions) els.actions.style.display = (tool === 'line' && draft.length) || (tool === 'arrow' && draft.length) ? 'flex' : 'none';
+    if (els.fontRow) els.fontRow.style.display = tool === 'text' ? 'flex' : 'none';
+    if (els.actions) els.actions.style.display = (tool === 'line' && draft.length) ? 'flex' : 'none';
     if (els.finishBtn) els.finishBtn.style.display = tool === 'line' ? '' : 'none';
   }
 
   function updateCursor() {
     var c = map.getContainer();
-    if (tool) c.classList.add('sb-cursor-crosshair'); else c.classList.remove('sb-cursor-crosshair');
-    c.style.touchAction = tool === 'freehand' ? 'none' : '';
+    c.classList.toggle('sb-cursor-crosshair', !!tool && tool !== 'text');
+    c.classList.toggle('sb-cursor-text', tool === 'text');
+    c.style.touchAction = (tool === 'freehand' || tool === 'arrow' || tool === 'rect') ? 'none' : '';
   }
 
   function updateToolButtons() {
@@ -564,7 +634,9 @@
 
   function setTool(next) {
     if (!isMember()) return;
+    closeTextEditor(false);
     clearDraft();
+    removeLineGuide();
     tool = (tool === next) ? null : next;
     if (tool === 'line') map.doubleClickZoom.disable(); else map.doubleClickZoom.enable();
     updateToolButtons();
@@ -576,11 +648,7 @@
 
   function renderDraftPreview() {
     clearPreview();
-    if (tool === 'arrow') {
-      if (draft.length === 1) {
-        addPreview(L.circleMarker(draft[0], { pane: 'simmcBoardPane', radius: 4, color: currentColor, weight: 2, fillColor: currentColor, fillOpacity: 0.9, interactive: false }));
-      }
-    } else if (tool === 'line') {
+    if (tool === 'line') {
       if (draft.length >= 2) {
         addPreview(L.polyline(draft, { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.75, dashArray: '6 5', interactive: false }));
       }
@@ -590,8 +658,64 @@
     }
   }
 
+  function updateLineGuide(ll) {
+    if (!draft.length) return;
+    var pts = [draft[draft.length - 1], ll];
+    if (!lineGuide) {
+      lineGuide = L.polyline(pts, { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.55, dashArray: '4 5', interactive: false }).addTo(map);
+    } else {
+      lineGuide.setLatLngs(pts);
+    }
+  }
+
+  function openTextEditor(e, latlng) {
+    closeTextEditor(false);
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'sb-text-input';
+    input.maxLength = 200;
+    input.placeholder = '输入文字…';
+    var oe = e.originalEvent || {};
+    var x = (oe.clientX != null) ? oe.clientX : 0;
+    var y = (oe.clientY != null) ? oe.clientY : 0;
+    input.style.left = Math.round(x) + 'px';
+    input.style.top = Math.round(y) + 'px';
+    input.style.color = currentColor;
+    input.style.fontSize = Math.max(12, Math.min(40, fontSize)) + 'px';
+    document.body.appendChild(input);
+    var composing = false;
+    var finished = false;
+    var editor = {
+      input: input,
+      finish: function (save) {
+        if (finished) return;
+        finished = true;
+        var val = input.value.trim();
+        if (input.parentNode) input.parentNode.removeChild(input);
+        if (textEditor === editor) textEditor = null;
+        if (save && val) {
+          submitDrawing({ kind: 'text', color: currentColor, width: 1, text: val, font_size: fontSize, point: [latlng.lat, latlng.lng] });
+        }
+      }
+    };
+    textEditor = editor;
+    input.addEventListener('compositionstart', function () { composing = true; });
+    input.addEventListener('compositionend', function () { composing = false; });
+    input.addEventListener('keydown', function (ev) {
+      if (ev.isComposing || composing || ev.keyCode === 229) return;
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); editor.finish(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); editor.finish(false); }
+      else { ev.stopPropagation(); }
+    });
+    input.addEventListener('blur', function () {
+      if (textEditor === editor) setTimeout(function () { if (textEditor === editor) editor.finish(false); }, 120);
+    });
+    setTimeout(function () { try { input.focus(); } catch (e) {} }, 10);
+  }
+
   function onMapClick(e) {
     if (!tool || !isMember()) return;
+    if (tool === 'arrow' || tool === 'freehand' || tool === 'rect') return;
     var raw = e.latlng;
     if (tool === 'parcel') {
       var info = charInfoAt(raw);
@@ -607,28 +731,18 @@
       });
       return;
     }
+    if (tool === 'text') {
+      if (textEditor) return;
+      openTextEditor(e, snapLatLng(raw));
+      return;
+    }
     var ll = snapLatLng(raw);
-    if (tool === 'arrow') {
-      if (!draft.length) {
-        draft = [ll];
-        renderDraftPreview();
-        updateHint();
-      } else {
-        var start = draft[0];
-        draft = [];
-        clearPreview();
-        if (map.distance(start, ll) >= 2) {
-          submitDrawing({ kind: 'arrow', color: currentColor, width: currentWidth, points: [[start.lat, start.lng], [ll.lat, ll.lng]] });
-        } else {
-          toast('箭头太短了');
-        }
-        updateHint();
-      }
-    } else if (tool === 'line') {
+    if (tool === 'line') {
       var last = draft[draft.length - 1];
-      if (last && map.distance(last, ll) < 0.5) return;
+      if (last && map.distance(last, ll) < 0.2) return;
       draft.push(ll);
       renderDraftPreview();
+      updateLineGuide(ll);
       updateHint();
     } else if (tool === 'emoji') {
       submitDrawing({ kind: 'emoji', color: currentColor, width: currentWidth, emoji: currentEmoji, size: emojiSize, point: [ll.lat, ll.lng] });
@@ -652,6 +766,7 @@
     if (pts.length < 2) { toast('路线至少需要 2 个点'); return; }
     draft = [];
     clearPreview();
+    removeLineGuide();
     submitDrawing({ kind: 'line', color: currentColor, width: currentWidth, points: pts.map(function (p) { return [p.lat, p.lng]; }) });
     updateHint();
   }
@@ -659,67 +774,146 @@
   function onMapMouseMove(e) {
     if (!tool || !isMember()) return;
     updateHover(e.latlng);
-    var ll = snapLatLng(e.latlng);
-    if (tool === 'arrow' && draft.length === 1) {
-      clearPreview();
-      addPreview(L.polyline([draft[0], ll], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.7, dashArray: '6 5', interactive: false }));
-      addPreview(L.circleMarker(draft[0], { pane: 'simmcBoardPane', radius: 4, color: currentColor, weight: 2, fillColor: currentColor, fillOpacity: 0.9, interactive: false }));
-    } else if (tool === 'line' && draft.length) {
-      renderDraftPreview();
-      addPreview(L.polyline([draft[draft.length - 1], ll], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.55, dashArray: '4 5', interactive: false }));
+    if (tool === 'line' && draft.length) {
+      updateLineGuide(snapLatLng(e.latlng));
     }
   }
 
-  // freehand pointer handlers
-  function freehandDown(e) {
-    if (tool !== 'freehand' || !isMember() || e.button !== 0) return;
+  // unified pointer drag handlers: arrow / freehand / rect
+  function pointerLatLng(e) {
+    return snapLatLng(map.mouseEventToLatLng(e));
+  }
+
+  function onPointerDown(e) {
+    if (!tool || !isMember() || e.button !== 0) return;
+    if (!(tool === 'freehand' || tool === 'arrow' || tool === 'rect')) return;
     e.preventDefault();
     e.stopPropagation();
-    strokeActive = true;
-    map.dragging.disable();
-    draft = [snapLatLng(map.mouseEventToLatLng(e))];
+    closeTextEditor(false);
+    clearPointerAction();
+    removeLineGuide();
     clearPreview();
-    var line = addPreview(L.polyline(draft, { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.85, interactive: false }));
-    line._freehand = true;
+    var start = pointerLatLng(e);
+    pointerAction = { tool: tool, pointerId: e.pointerId, start: start, current: start };
+    map.dragging.disable();
+    if (tool === 'freehand') {
+      pointerAction.line = addPreview(L.polyline([start], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.88, interactive: false, lineCap: 'round', lineJoin: 'round' }));
+    } else if (tool === 'arrow') {
+      pointerAction.line = addPreview(L.polyline([start, start], { pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.85, interactive: false, lineCap: 'round' }));
+      pointerAction.head = L.marker(start, {
+        pane: 'simmcBoardPane', interactive: false,
+        icon: L.divIcon({ className: 'sb-arrow-icon', html: arrowSvg(currentColor, 0), iconSize: [18, 18], iconAnchor: [9, 9] })
+      }).addTo(map);
+    } else if (tool === 'rect') {
+      pointerAction.rect = addPreview(L.rectangle(L.latLngBounds(start, start), {
+        pane: 'simmcBoardPane', color: currentColor, weight: currentWidth, opacity: 0.85,
+        fillColor: currentColor, fillOpacity: 0.16, dashArray: '5 4', interactive: false
+      }));
+    }
     try { map.getContainer().setPointerCapture(e.pointerId); } catch (err) {}
+    updateHover(map.mouseEventToLatLng(e));
   }
 
-  function freehandMove(e) {
-    if (!strokeActive) return;
+  function onPointerMove(e) {
+    if (!pointerAction) return;
     e.preventDefault();
-    var ll = snapLatLng(map.mouseEventToLatLng(e));
-    var last = draft[draft.length - 1];
-    if (last && map.distance(last, ll) < 0.2) return;
-    draft.push(ll);
-    for (var i = previewLayers.length - 1; i >= 0; i--) {
-      var layer = previewLayers[i];
-      if (layer._freehand && layer.setLatLngs) { layer.setLatLngs(draft); break; }
+    var raw = map.mouseEventToLatLng(e);
+    updateHover(raw);
+    var cur = snapLatLng(raw);
+    var pa = pointerAction;
+    if (pa.tool === 'freehand') {
+      var pts = pa.line.getLatLngs();
+      var last = pts[pts.length - 1];
+      if (last && map.distance(last, cur) < 0.12) return;
+      pa.line.addLatLng(cur);
+      pa.current = cur;
+    } else if (pa.tool === 'arrow') {
+      pa.current = cur;
+      pa.line.setLatLngs([pa.start, cur]);
+      if (pa.head) {
+        pa.head.setLatLng(cur);
+        rotateArrowElement(pa.head.getElement(), arrowAngle([pa.start.lat, pa.start.lng], [cur.lat, cur.lng]));
+      }
+    } else if (pa.tool === 'rect') {
+      pa.current = cur;
+      pa.rect.setBounds(L.latLngBounds(pa.start, cur));
     }
   }
 
-  function freehandUp(e) {
-    if (!strokeActive) return;
-    strokeActive = false;
-    try { map.getContainer().releasePointerCapture(e.pointerId); } catch (err) {}
+  function onPointerUp(e) {
+    if (!pointerAction) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var pa = pointerAction;
+    pointerAction = null;
+    try { map.getContainer().releasePointerCapture(pa.pointerId); } catch (err) {}
+    if (pa.head && map.hasLayer(pa.head)) map.removeLayer(pa.head);
     map.dragging.enable();
-    var pts = draft.slice();
-    draft = [];
-    clearPreview();
-    if (pts.length >= 2) {
-      submitDrawing({ kind: 'freehand', color: currentColor, width: currentWidth, points: pts.map(function (p) { return [p.lat, p.lng]; }) });
+    if (pa.tool === 'freehand') {
+      var pts = pa.line.getLatLngs();
+      clearPreview();
+      var arr = pts.map(function (p) { return [p.lat, p.lng]; });
+      if (arr.length >= 2) submitDrawing({ kind: 'freehand', color: currentColor, width: currentWidth, points: arr });
+    } else if (pa.tool === 'arrow') {
+      var cur = pa.current;
+      clearPreview();
+      if (pa.start && cur && map.distance(pa.start, cur) >= 1.2) {
+        submitDrawing({ kind: 'arrow', color: currentColor, width: currentWidth, points: [[pa.start.lat, pa.start.lng], [cur.lat, cur.lng]] });
+      }
+    } else if (pa.tool === 'rect') {
+      var a = pa.start, b = pa.current;
+      clearPreview();
+      if (a && b && Math.abs(a.lat - b.lat) > 0.01 && Math.abs(a.lng - b.lng) > 0.01) {
+        submitDrawing({ kind: 'rect', color: currentColor, width: currentWidth, points: [[a.lat, a.lng], [b.lat, b.lng]] });
+      }
     }
     updateHint();
   }
 
+  function onPointerCancel() {
+    if (!pointerAction) return;
+    clearPointerAction();
+    clearPreview();
+    updateHint();
+  }
+
+  function undoLastMine() {
+    if (!me) return;
+    var mine = drawings.filter(function (d) { return d.user_id === me.id; });
+    if (!mine.length) { toast('没有可撤销的绘制'); return; }
+    var last = mine[mine.length - 1];
+    api('/auth-api/drawings/' + last.id, 'DELETE').then(function (res) {
+      if (!res.ok) { toast(res.error || '撤销失败'); return; }
+      toast('已撤销上一条');
+      fetchDrawings(true);
+    }).catch(function () { toast('网络错误'); });
+  }
+
   function onKeyDown(e) {
+    var tag = ((e.target && e.target.tagName) || '').toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+    if (textEditor) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
+      if (isMember()) { e.preventDefault(); undoLastMine(); }
+      return;
+    }
+    if (e.key === 'Enter' && tool === 'line' && draft.length >= 2) {
+      e.preventDefault();
+      finishLine();
+      return;
+    }
     if (e.key === 'Escape') {
       if (tool) {
+        closeTextEditor(false);
         clearDraft();
+        removeLineGuide();
         tool = null;
         map.doubleClickZoom.enable();
         updateToolButtons();
         updateCursor();
         updateHint();
+        if (hoverGroup) hoverGroup.clearLayers();
+        if (els.hoverInfo) els.hoverInfo.textContent = '';
       }
       if (els.modal && els.modal.classList.contains('show')) closeModal();
     }
@@ -768,7 +962,7 @@
 
     if (isMember()) {
       var tools = el('div', 'sb-tools');
-      [['arrow', '箭头'], ['line', '路线'], ['freehand', '自由'], ['emoji', '表情'], ['parcel', '地块']].forEach(function (pair) {
+      [['arrow', '箭头'], ['line', '路线'], ['freehand', '自由'], ['rect', '矩形'], ['text', '文字'], ['emoji', '表情'], ['parcel', '地块']].forEach(function (pair) {
         var btn = el('button', null, pair[1]);
         btn.type = 'button';
         btn.setAttribute('data-tool', pair[0]);
@@ -820,6 +1014,27 @@
       widthRow.appendChild(range);
       widthRow.appendChild(rangeVal);
       body.appendChild(widthRow);
+
+      var fontRow = el('div', 'sb-row');
+      fontRow.style.display = 'none';
+      fontRow.appendChild(el('span', 'sb-label', '字号'));
+      var fRange = document.createElement('input');
+      fRange.type = 'range';
+      fRange.className = 'sb-range';
+      fRange.min = '10';
+      fRange.max = '64';
+      fRange.value = String(fontSize);
+      var fVal = el('span', 'sb-range-val', String(fontSize));
+      fRange.addEventListener('input', function () {
+        fontSize = Math.max(10, Math.min(64, Number(fRange.value) || 20));
+        fVal.textContent = String(fontSize);
+      });
+      fontRow.appendChild(fRange);
+      fontRow.appendChild(fVal);
+      body.appendChild(fontRow);
+      els.fontRow = fontRow;
+      els.fontSizeRange = fRange;
+      els.fontSizeVal = fVal;
 
       var emojiRow = el('div', 'sb-emojis');
       EMOJIS.forEach(function (em) {
@@ -886,16 +1101,25 @@
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', function () {
         clearDraft();
+        removeLineGuide();
         tool = null;
         map.doubleClickZoom.enable();
         updateToolButtons();
         updateCursor();
+        updateHint();
       });
       actions.appendChild(finishBtn);
       actions.appendChild(cancelBtn);
       els.finishBtn = finishBtn;
       els.actions = actions;
       body.appendChild(actions);
+
+      var undoRow = el('div', 'sb-row-btns');
+      var undoBtn = el('button', 'sb-btn', '↶ 撤销上一条 (Ctrl+Z)');
+      undoBtn.type = 'button';
+      undoBtn.addEventListener('click', undoLastMine);
+      undoRow.appendChild(undoBtn);
+      body.appendChild(undoRow);
     }
 
     var list = el('div', 'sb-list');
@@ -1213,11 +1437,16 @@
         a.appendChild(el('span', log.action === 'create' ? 'sb-log-action-create' : 'sb-log-action-delete', log.action === 'create' ? '创建' : '删除'));
         tr.appendChild(a);
         tr.appendChild(el('td', null, KIND_LABEL[log.kind] || log.kind));
-        var summary = log.kind === 'emoji'
-          ? ((log.geometry && log.geometry.point) ? String(log.geometry.emoji || '') + ' @ ' + log.geometry.point.map(function (v) { return Number(v).toFixed(2); }).join(', ') : '')
-          : (log.kind === 'parcel'
-            ? ((log.geometry && log.geometry.mode === 'territory' && log.geometry.territory_name ? '领土 ' + log.geometry.territory_name : ('区块 ' + ((log.geometry && log.geometry.cell) || []).join(','))) + ' · ' + log.color)
-            : ((log.geometry && log.geometry.points) ? (log.geometry.points.length + ' 点 · ' + log.color) : ''));
+        var summary = '';
+        if (log.kind === 'emoji') {
+          summary = (log.geometry && log.geometry.point) ? String(log.geometry.emoji || '') + ' @ ' + log.geometry.point.map(function (v) { return Number(v).toFixed(2); }).join(', ') : '';
+        } else if (log.kind === 'text') {
+          summary = '“' + String((log.geometry && log.geometry.text) || '').slice(0, 24) + '” · ' + log.color;
+        } else if (log.kind === 'parcel') {
+          summary = ((log.geometry && log.geometry.mode === 'territory' && log.geometry.territory_name ? '领土 ' + log.geometry.territory_name : ('区块 ' + ((log.geometry && log.geometry.cell) || []).join(','))) + ' · ' + log.color);
+        } else if (log.geometry && log.geometry.points) {
+          summary = log.geometry.points.length + ' 点 · ' + log.color;
+        }
         tr.appendChild(el('td', 'sb-muted', summary));
         tbody.appendChild(tr);
       });
@@ -1324,10 +1553,10 @@
       });
 
       var container = map.getContainer();
-      container.addEventListener('pointerdown', freehandDown, true);
-      container.addEventListener('pointermove', freehandMove, true);
-      container.addEventListener('pointerup', freehandUp, true);
-      container.addEventListener('pointercancel', freehandUp, true);
+      container.addEventListener('pointerdown', onPointerDown, true);
+      container.addEventListener('pointermove', onPointerMove, true);
+      container.addEventListener('pointerup', onPointerUp, true);
+      container.addEventListener('pointercancel', onPointerCancel, true);
       window.addEventListener('keydown', onKeyDown);
 
       loadParcelData();
