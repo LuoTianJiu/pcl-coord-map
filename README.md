@@ -8,12 +8,43 @@
 - 后端：FastAPI + WebSocket + SQLite；网页用 Leaflet（`CRS.Simple`，与 squaremap 相同的坐标换算）
 - **网页地图已完整复刻原站**（`http://texture.simpfun.cn:44565/` 的前端与全部数据镜像到本机）：搜索、图层与图例、国家/城市/领地详情、战区着色渲染、历史快照回溯、战场回放、地形资源等原站功能全部可用；我们的玩家追踪点叠加在地图上（只显示名称，点击显示坐标），玩家列表同步为追踪玩家
 - 保留原自研精简页在 `/tracker`（玩家点 + 图层勾选 + 手机端底部抽屉），作为备用视图
+- **登录系统 + 角色权限 + 战略板**：注册并绑定 QQ 后为游客；管理员可提权为成员；成员可查看实时坐标并在网页地图上绘制箭头/路线/自由轨迹/表情（可选颜色与线宽），每次绘制/删除都写入 MySQL 记录
 
 ## 端口
 
 - 需要公网放行：**TCP 44566**（华为云安全组 → 入方向 → 允许 `0.0.0.0/0` 访问 44566）
-- 服务器本机 `ufw` 已放行 44566；44567 仅监听 `127.0.0.1`（uvicorn），**不需要**对外开放
-- 访问地址：`http://120.46.205.192:44566/`
+- 服务器本机 `ufw` 已放行 44566；44567（主后端）与 44568（认证/战略板后端）仅监听 `127.0.0.1`（uvicorn），**不需要**对外开放；MySQL 仅本机 3306
+- 访问地址：`http://120.46.205.192:44566/`，登录页：`http://120.46.205.192:44566/login`
+
+## 登录系统与权限 / 战略板
+
+- **入口**：`/login`；未登录（或已登录但未绑定 QQ）访问 `/` 会被 nginx `auth_request` 302 重定向到 `/login?next=%2F`
+- **流程**：注册（用户名 + 密码）→ 自动登录 → 绑定 QQ（5-12 位数字，唯一）→ 角色为 **游客** → 管理员在页面右上角「管理」面板「提权为成员」→ 变为 **成员**
+- **角色权限**：
+  - 游客：可查看地图（瓦片/战区/图层/历史/战场回放）与战略板绘制内容（只读）；**看不到实时玩家坐标**：玩家标签页被隐藏，`/tiles/players.json` 返回空列表，`/ws` 拒绝连接（关闭码 4403），`simmc-tracker.js` 检测到游客后也不连接 WS；不能调用绘制写接口（403）
+  - 成员：可查看实时玩家坐标（圆点 + 玩家列表 + WS 实时更新），并可在战略板上绘制/删除自己的绘制
+  - 管理员：拥有成员权限 + 右上角「管理」面板：用户列表与提权/降级（游客 ↔ 成员，不能修改管理员账号）、全部绘制记录（创建/删除审计日志）
+- **战略板**（右上角面板，成员/管理员）：
+  - 工具：`箭头`（点起点+终点）、`路线`（多点折线，双击或点「完成路线」结束，Esc 取消）、`自由`（按住鼠标拖动自由绘制）、`表情`（16 个常用 emoji，选中后点击地图放置，可连续放）
+  - 样式：9 个预设颜色 + 自定义取色器；线宽 2–12；每次绘制保存到 MySQL 并记录作者/时间/类型/颜色/几何数据
+  - 同步：页面每 4 秒拉取 `/auth-api/drawings`，新增/删除自动重绘；点击记录可定位到对应绘制；成员可删除自己的绘制，管理员可删除任意绘制
+  - 记录：`drawings` 保存当前绘制；`drawing_logs` 在每次创建/删除时追加一条（操作者 `username`、动作 `create/delete`、类型、颜色、完整 `geometry`、时间），管理面板「绘制记录」可查看
+- **认证后端**：`auth_server.py`（FastAPI + PyMySQL，监听 `127.0.0.1:44568`，systemd `simmc-auth.service`），nginx `/auth-api/` 反代：
+  - `POST /auth-api/register`、`/login`、`/logout`、`/bind-qq`、`/change-password`
+  - `GET /auth-api/me`、`/auth-api/nginx-auth`（nginx 子请求，校验登录且已绑定 QQ 返回 204）
+  - `GET/POST /auth-api/drawings`、`DELETE /auth-api/drawings/{id}`、`GET /auth-api/drawings/logs`
+  - `GET /auth-api/admin/users`、`POST /auth-api/admin/set-role`（仅管理员）
+- **MySQL**（MySQL 8.0，数据库 `simmc_auth`，utf8mb4；表结构见 `server/schema.sql`）：
+  - `users(id, username UNIQUE, password_hash, qq UNIQUE NULL, role ENUM('guest','member','admin'), created_at, updated_at, last_login_at)`
+  - `sessions(token_hash PK, user_id FK, created_at, expires_at, ip, user_agent)`（cookie `simmc_session`：HttpOnly + SameSite=Lax，30 天；DB 只存 token 的 SHA-256）
+  - `drawings(id, user_id, username, kind ENUM('arrow','line','freehand','emoji'), color, width, emoji, size, geometry JSON, created_at)`
+  - `drawing_logs(id, drawing_id, user_id, username, action ENUM('create','delete'), kind, color, geometry JSON, created_at)`
+  - 数据库连接配置在 `/srv/simmc-track/data/auth-db.json`（chmod 600，不入库）；密码使用 PBKDF2-HMAC-SHA256（26 万次迭代 + 随机盐）
+  - 初始管理员账号 `admin`，初始密码由部署时生成并单独告知；重置管理员密码/再建管理员：
+    ```bash
+    cd /srv/simmc-track && ./venv/bin/python auth_server.py create-admin admin '新密码'
+    ```
+  - 主后端 `app.py` 通过同一 MySQL `sessions+users` 校验 cookie：`/tiles/players.json` 仅成员/管理员返回数据，`/ws` 非成员关闭 4403
 
 ## 网页地图（前端）
 
@@ -53,8 +84,13 @@
 |---|---|
 | `app.py` | FastAPI 后端：`POST /api/position`、`GET /api/positions`、`GET /api/health`、`GET/POST /api/layer-prefs`、`WS /ws`、`/api/admin/*` 管理接口（需 `X-Admin-Token`）；内置定时任务每 2 小时自动清空历史坐标 |
 | `sync_map.py` | 地图镜像：从 `http://texture.simpfun.cn:44565` 同步瓦片（转 WebP）、`settings.json`、`markers.json`（拆分为 `markers/*.json`）、注册图标、原站前端静态资源（含 worker）、`warzone.json`、历史快照 `history/`、战场数据 `tactical/`；ETag 增量，并发下载 |
-| `orig-web/` | 原站前端镜像（`index.html`、`assets/`、`favicon.ico`）+ 注入的 `simmc-tracker.js`（约 360KB） |
-| `orig/simmc-tracker.js` | 仓库源码：注入原站首页的玩家追踪脚本 |
+| `auth_server.py` | 认证 + 战略板后端（FastAPI + MySQL，127.0.0.1:44568） |
+| `schema.sql` | MySQL 建表 SQL（`users` / `sessions` / `drawings` / `drawing_logs`） |
+| `auth-web/login.html` | 登录/注册/绑定 QQ 页面（`/login`） |
+| `orig-web/` | 原站前端镜像（`index.html`、`assets/`、`favicon.ico`）+ 注入的 `simmc-tracker.js` 与 `simmc-board.js` |
+| `orig/simmc-tracker.js` | 仓库源码：注入原站首页的玩家追踪脚本（按角色决定是否连 WS） |
+| `orig/simmc-board.js` | 仓库源码：注入原站首页的登录用户条/权限 UI/战略板绘制/管理面板 |
+| `data/auth-db.json` | MySQL 连接配置（chmod 600，不在仓库内） |
 | `mapdata/tiles/` | 瓦片（`minecraft_overworld/{z}/{x}_{y}.webp`，约 1375 张 / ~80MB）+ `markers/` + `settings.json` + `warzone.json`（3.1MB） |
 | `mapdata/history/` | 历史快照镜像：`minecraft_overworld/index.json` + `blobs/*.json.gz`（506 个快照 / 1531 个块 / ~111MB） |
 | `mapdata/tactical/` | 战场回放数据镜像：`minecraft_overworld/index.json` + `kills/*.json` + `tracks/*.json.gz`（162 小时 / ~146MB） |
@@ -62,12 +98,12 @@
 | `data/positions.db` | SQLite 坐标历史（每 2 小时自动清空一次，每 2 小时整点：00:00 / 02:00 / … / 22:00，服务器本地时间） |
 | `data/layer-prefs.json` | 网页图层勾选设置（服务器端保存，所有人共享） |
 | `data/blocked-users.json` / `data/admin-token.txt` | 被删除用户的忽略名单 / 管理接口 token（不出现在前端） |
-| `venv/` | 后端 Python 虚拟环境（fastapi / uvicorn / websockets / pillow） |
+| `venv/` | 后端 Python 虚拟环境（fastapi / uvicorn / websockets / pillow / pymysql / cryptography） |
 | `deploy/` | systemd 与 nginx 配置 |
 
-- systemd：`simmc-track.service`（uvicorn `127.0.0.1:44567`，约 35MB 内存，`MemoryMax=256M`）
+- systemd：`simmc-track.service`（uvicorn `127.0.0.1:44567`，约 35MB 内存，`MemoryMax=256M`）；`simmc-auth.service`（uvicorn `127.0.0.1:44568`，约 35MB 内存，`MemoryMax=160M`）；MySQL 8 `mysql.service`（本机 3306）
 - 自动清理历史 ID：后端 `auto_clear_loop` 每天偶数整点（00:00、02:00、…、22:00，CST）调用 `clear_all()` 清空数据库并广播 `clear-all`，在线客户端 1 秒内会重新上报自己的位置，离线/历史 ID 随之消失；不改动 `blocked-users.json` 忽略名单，日志记录 `[auto-clear] cleared N position rows`
-- nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`/` 读 `orig-web/` 原站前端；`/tiles/`（含 `.png → .webp` 重写）、`/history/`、`/tactical/`、`/images/`、`/assets/`、`/vendor/` 直读静态文件（带缓存）；`/tiles/players.json` 反代到后端动态生成；`/api/`、`/ws` 反代 44567；`= /tracker` 返回自研追踪页；`/downloads/` 404；开启 gzip（含 `text/javascript`）
+- nginx：`/etc/nginx/sites-available/simmc-track` 监听 44566；`= /login` 返回 `auth-web/login.html`；`/auth-api/` 反代 44568；`= /_auth`（internal）调用 `44568/auth-api/nginx-auth` 作为 `auth_request`；`= /`、`= /index.html`（以及 `/tracker`）需通过 `auth_request` 否则 302 `/login?next=%2F`；`/tiles/`（含 `.png → .webp` 重写）、`/history/`、`/tactical/`、`/images/`、`/assets/`、`/vendor/` 直读静态文件（动态数据 no-cache）；`/tiles/players.json` 反代到 44567 动态生成（成员校验）；`/api/`、`/ws` 反代 44567；`/downloads/` 404；开启 gzip
 - cron（`crontab -l`）：
   - `*/30 * * * *`：每 30 分钟同步一次
   - `0 20 * * *`：启动 `/srv/simmc-track/venv/bin/python /srv/simmc-track/sync_burst.py`，在 20:00–21:00 内每 30 秒非阻塞触发一次 `sync_map.py`（`sync.lock` 保证重叠时跳过）
@@ -209,7 +245,9 @@ pcl-coord-map/
 │  ├─ src/OcrTest/                离线 OCR 测试工具
 │  └─ dist/                       构建产物（PclHarmony 三件套 + plugins/CoordTracker.dll）
 └─ server/
-   ├─ app.py / sync_map.py / sync_burst.py / requirements.txt
+   ├─ app.py / sync_map.py / sync_burst.py / auth_server.py / schema.sql / requirements.txt
+   ├─ auth-web/login.html         登录/注册/绑定 QQ 页面
    ├─ orig/simmc-tracker.js       注入原站首页的玩家追踪脚本
-   └─ deploy/                     simmc-track.service / nginx-simmc-track.conf
+   ├─ orig/simmc-board.js         注入原站首页的战略板与权限/管理面板
+   └─ deploy/                     simmc-track.service / simmc-auth.service / nginx-simmc-track.conf
 ```

@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>登录 · SimMC 战略地图</title>
+<style>
+  :root {
+    --bg0: #0c1117;
+    --bg1: #131b24;
+    --panel: rgba(22, 29, 38, .92);
+    --panel-2: rgba(30, 39, 50, .85);
+    --line: rgba(255, 255, 255, .1);
+    --text: #e8edf3;
+    --muted: #8f9bab;
+    --gold: #d9b36c;
+    --gold-2: #f0cf95;
+    --danger: #ff7b72;
+    --ok: #62d28a;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(1100px 650px at 15% 10%, rgba(217, 179, 108, .13), transparent 60%),
+      radial-gradient(900px 700px at 90% 90%, rgba(61, 122, 168, .18), transparent 60%),
+      linear-gradient(160deg, #0b1016 0%, #111923 55%, #0d141c 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+    min-height: 100dvh;
+  }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    opacity: .35;
+    background-image:
+      linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(circle at 50% 45%, #000 20%, transparent 78%);
+    -webkit-mask-image: radial-gradient(circle at 50% 45%, #000 20%, transparent 78%);
+  }
+  .wrap { width: min(420px, 100%); position: relative; z-index: 1; }
+  .brand { text-align: center; margin-bottom: 20px; }
+  .brand .logo {
+    width: 54px; height: 54px; margin: 0 auto 12px;
+    border-radius: 15px;
+    background: linear-gradient(145deg, #2a3442, #18212c);
+    border: 1px solid rgba(217,179,108,.45);
+    box-shadow: 0 10px 28px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.08);
+    display: grid; place-items: center;
+    font-size: 25px;
+  }
+  .brand h1 { margin: 0; font-size: 22px; letter-spacing: .06em; font-weight: 700; }
+  .brand p { margin: 7px 0 0; color: var(--muted); font-size: 12.5px; letter-spacing: .02em; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: 0 24px 70px rgba(0,0,0,.5);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    overflow: hidden;
+  }
+  .tabs { display: flex; padding: 8px 8px 0; gap: 4px; border-bottom: 1px solid var(--line); }
+  .tab {
+    flex: 1; appearance: none; border: 0; background: transparent;
+    color: var(--muted); font: inherit; font-size: 14.5px; font-weight: 600;
+    padding: 12px 8px 13px; cursor: pointer; position: relative; border-radius: 10px 10px 0 0;
+    transition: color .15s, background .15s;
+  }
+  .tab:hover { color: var(--text); background: rgba(255,255,255,.03); }
+  .tab.active { color: var(--gold-2); }
+  .tab.active::after {
+    content: ""; position: absolute; left: 22%; right: 22%; bottom: -1px; height: 2px;
+    background: linear-gradient(90deg, transparent, var(--gold), transparent);
+  }
+  .body { padding: 22px 22px 24px; }
+  .view[hidden] { display: none !important; }
+  .view h2 { margin: 0 0 4px; font-size: 17px; font-weight: 700; }
+  .view .sub { margin: 0 0 18px; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+  .field { margin-bottom: 13px; }
+  .field label { display: block; font-size: 12px; color: #b8c2cf; margin-bottom: 6px; letter-spacing: .03em; }
+  .input-wrap { position: relative; }
+  input[type=text], input[type=password], input[type=tel] {
+    width: 100%; height: 44px; padding: 0 13px;
+    background: rgba(9, 13, 18, .65);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--text); font: inherit; font-size: 14px;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s, background .15s;
+  }
+  input::placeholder { color: #5f6b7a; }
+  input:focus { border-color: rgba(217,179,108,.65); box-shadow: 0 0 0 3px rgba(217,179,108,.14); background: rgba(9,13,18,.85); }
+  input.invalid { border-color: rgba(255,123,114,.7); }
+  .eye {
+    position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+    background: transparent; border: 0; color: var(--muted); cursor: pointer;
+    font-size: 12px; padding: 6px 7px; border-radius: 7px;
+  }
+  .eye:hover { color: var(--text); background: rgba(255,255,255,.06); }
+  .field input[type=password] { padding-right: 54px; }
+  .hint { margin-top: 6px; font-size: 11.5px; color: #6f7c8c; line-height: 1.5; }
+  .msg {
+    display: none; margin-bottom: 14px; padding: 10px 12px; border-radius: 10px;
+    font-size: 12.5px; line-height: 1.55; word-break: break-word;
+  }
+  .msg.show { display: block; }
+  .msg.error { background: rgba(255,123,114,.12); border: 1px solid rgba(255,123,114,.38); color: #ffb4ae; }
+  .msg.ok { background: rgba(98,210,138,.12); border: 1px solid rgba(98,210,138,.35); color: #a6ecc0; }
+  .btn {
+    width: 100%; height: 44px; border-radius: 10px; border: 0;
+    font: inherit; font-size: 14.5px; font-weight: 700; letter-spacing: .03em;
+    cursor: pointer; transition: transform .06s, filter .15s, opacity .15s;
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(180deg, #e6c383, #c59a55);
+    color: #24180a;
+    box-shadow: 0 8px 20px rgba(197,154,85,.22);
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+  .btn-ghost {
+    background: rgba(255,255,255,.05); color: var(--text);
+    border: 1px solid var(--line);
+  }
+  .btn-ghost:hover:not(:disabled) { background: rgba(255,255,255,.09); }
+  .btn-row { display: flex; gap: 10px; }
+  .btn-row .btn { flex: 1; }
+  .divider { height: 1px; background: var(--line); margin: 17px 0; }
+  .note {
+    background: rgba(217,179,108,.07); border: 1px solid rgba(217,179,108,.2);
+    border-radius: 10px; padding: 10px 12px; font-size: 12px; color: #cbb994; line-height: 1.65;
+  }
+  .role-tag {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    vertical-align: 1px; margin-left: 6px;
+  }
+  .role-guest { background: rgba(143,155,171,.18); color: #c2ccd8; border: 1px solid rgba(143,155,171,.35); }
+  .role-member { background: rgba(98,210,138,.14); color: #9ee9bb; border: 1px solid rgba(98,210,138,.35); }
+  .role-admin { background: rgba(217,179,108,.16); color: #f0cf95; border: 1px solid rgba(217,179,108,.4); }
+  .who { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .avatar {
+    width: 42px; height: 42px; border-radius: 12px; flex: none;
+    display: grid; place-items: center; font-weight: 700; font-size: 17px;
+    background: linear-gradient(145deg, #273240, #18202b); border: 1px solid var(--line); color: var(--gold-2);
+  }
+  .who .name { font-size: 15px; font-weight: 700; word-break: break-all; }
+  .who .meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .steps { display: flex; gap: 8px; margin-bottom: 18px; }
+  .step { flex: 1; text-align: center; font-size: 11.5px; color: var(--muted); padding: 7px 4px; border-radius: 8px; background: rgba(255,255,255,.03); border: 1px solid transparent; }
+  .step.on { color: var(--gold-2); border-color: rgba(217,179,108,.35); background: rgba(217,179,108,.07); }
+  .foot { text-align: center; margin-top: 16px; font-size: 11.5px; color: #5f6b7a; }
+  @media (max-width: 420px) {
+    body { padding: 16px 12px; }
+    .body { padding: 18px 16px 20px; }
+    .brand h1 { font-size: 19px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <div class="logo">🗺️</div>
+    <h1>SimMC 战略地图</h1>
+    <p>登录指挥系统 · 战略板 · 实时玩家坐标</p>
+  </div>
+
+  <div class="card">
+    <div class="tabs" id="tabs">
+      <button class="tab active" id="tab-login" type="button">登录</button>
+      <button class="tab" id="tab-register" type="button">注册</button>
+    </div>
+    <div class="body">
+      <!-- LOGIN -->
+      <div class="view" id="view-login">
+        <h2>欢迎回来</h2>
+        <p class="sub">使用你的账号登录，进入地图与战略板。</p>
+        <div class="msg" id="login-msg"></div>
+        <form id="login-form" autocomplete="on">
+          <div class="field">
+            <label for="login-user">用户名</label>
+            <input type="text" id="login-user" name="username" placeholder="输入用户名" maxlength="20" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="login-pass">密码</label>
+            <div class="input-wrap">
+              <input type="password" id="login-pass" name="password" placeholder="输入密码" maxlength="72" autocomplete="current-password" required>
+              <button type="button" class="eye" data-target="login-pass">显示</button>
+            </div>
+          </div>
+          <button class="btn btn-primary" id="login-submit" type="submit">登 录</button>
+        </form>
+        <div class="divider"></div>
+        <div class="note">注册并绑定 QQ 后为游客，可查看地图与战略板；管理员提权为成员后可查看实时坐标位置并绘制战略板。</div>
+      </div>
+
+      <!-- REGISTER -->
+      <div class="view" id="view-register" hidden>
+        <h2>创建账号</h2>
+        <p class="sub">注册完成后需要绑定 QQ，绑定后角色为「游客」。</p>
+        <div class="msg" id="register-msg"></div>
+        <form id="register-form" autocomplete="off">
+          <div class="field">
+            <label for="reg-user">用户名</label>
+            <input type="text" id="reg-user" name="username" placeholder="2-20 位中文、字母、数字或下划线" maxlength="20" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="reg-pass">密码</label>
+            <div class="input-wrap">
+              <input type="password" id="reg-pass" name="password" placeholder="至少 6 位" maxlength="72" autocomplete="new-password" required>
+              <button type="button" class="eye" data-target="reg-pass">显示</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="reg-pass2">确认密码</label>
+            <div class="input-wrap">
+              <input type="password" id="reg-pass2" name="password2" placeholder="再次输入密码" maxlength="72" autocomplete="new-password" required>
+              <button type="button" class="eye" data-target="reg-pass2">显示</button>
+            </div>
+          </div>
+          <button class="btn btn-primary" id="register-submit" type="submit">注册并绑定 QQ</button>
+        </form>
+      </div>
+
+      <!-- BIND QQ -->
+      <div class="view" id="view-bind" hidden>
+        <div class="steps">
+          <div class="step on">1. 注册 / 登录</div>
+          <div class="step on">2. 绑定 QQ</div>
+          <div class="step">3. 进入地图</div>
+        </div>
+        <h2>绑定 QQ</h2>
+        <p class="sub" id="bind-sub">绑定 QQ 后才能进入地图。一个 QQ 只能绑定一个账号。</p>
+        <div class="msg" id="bind-msg"></div>
+        <form id="bind-form" autocomplete="off">
+          <div class="field">
+            <label for="bind-qq">QQ 号</label>
+            <input type="tel" id="bind-qq" name="qq" placeholder="5-12 位 QQ 号" maxlength="12" inputmode="numeric" autocomplete="off" required>
+            <div class="hint">当前账号：<span id="bind-user"></span></div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="bind-submit" type="submit">绑定并进入地图</button>
+            <button class="btn btn-ghost" type="button" id="bind-logout">退出登录</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- LOGGED IN -->
+      <div class="view" id="view-logged" hidden>
+        <div class="who">
+          <div class="avatar" id="logged-avatar">U</div>
+          <div>
+            <div class="name"><span id="logged-name"></span><span class="role-tag" id="logged-role"></span></div>
+            <div class="meta" id="logged-meta"></div>
+          </div>
+        </div>
+        <div class="msg ok show">你已登录。</div>
+        <div class="btn-row">
+          <button class="btn btn-primary" type="button" id="logged-enter">进入地图</button>
+          <button class="btn btn-ghost" type="button" id="logged-logout">退出登录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="foot">SimMC 战略地图 · 需要登录后访问</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var ROLE_LABEL = { guest: '游客', member: '成员', admin: '管理员' };
+  var params = new URLSearchParams(location.search);
+  var nextUrl = params.get('next') || '/';
+  if (!/^\/(?!\/)/.test(nextUrl)) nextUrl = '/';
+
+  var currentUser = null;
+
+  function $(id) { return document.getElementById(id); }
+  function show(view) {
+    ['login', 'register', 'bind', 'logged'].forEach(function (v) {
+      $('view-' + v).hidden = v !== view;
+    });
+    $('tabs').style.display = (view === 'login' || view === 'register') ? '' : 'none';
+    $('tab-login').classList.toggle('active', view === 'login');
+    $('tab-register').classList.toggle('active', view === 'register');
+  }
+  function msg(id, text, kind) {
+    var el = $(id);
+    if (!text) { el.className = 'msg'; el.textContent = ''; return; }
+    el.className = 'msg show ' + (kind || 'error');
+    el.textContent = text;
+  }
+  function setLoading(btn, loading, normalText) {
+    btn.disabled = !!loading;
+    btn.textContent = loading ? '请稍候…' : normalText;
+  }
+  function api(path, method, body) {
+    var opts = { method: method || 'GET', credentials: 'same-origin', headers: { 'Accept': 'application/json' }, cache: 'no-store' };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (res) {
+      return res.json().catch(function () { return { ok: false, error: '服务器返回异常（' + res.status + '）' }; }).then(function (data) {
+        data._status = res.status;
+        return data;
+      });
+    });
+  }
+
+  // password visibility toggles
+  Array.prototype.forEach.call(document.querySelectorAll('.eye'), function (btn) {
+    btn.addEventListener('click', function () {
+      var input = $(btn.dataset.target);
+      if (!input) return;
+      var showPw = input.type === 'password';
+      input.type = showPw ? 'text' : 'password';
+      btn.textContent = showPw ? '隐藏' : '显示';
+    });
+  });
+
+  function showBind(user) {
+    currentUser = user;
+    show('bind');
+    $('bind-user').textContent = user.username;
+    $('bind-sub').textContent = '绑定 QQ 后才能进入地图。一个 QQ 只能绑定一个账号。';
+    msg('bind-msg', '');
+    $('bind-qq').value = '';
+    setTimeout(function () { $('bind-qq').focus(); }, 60);
+  }
+
+  function showLogged(user) {
+    currentUser = user;
+    show('logged');
+    $('logged-name').textContent = user.username;
+    $('logged-role').textContent = ROLE_LABEL[user.role] || user.role;
+    $('logged-role').className = 'role-tag role-' + user.role;
+    $('logged-avatar').textContent = user.username.slice(0, 1).toUpperCase();
+    $('logged-meta').textContent = 'QQ：' + user.qq + ' · 角色：' + (ROLE_LABEL[user.role] || user.role);
+  }
+
+  function afterAuth(data) {
+    var user = data.user;
+    msg('login-msg', '');
+    msg('register-msg', '');
+    if (data.needs_qq || !user.qq) {
+      showBind(user);
+    } else {
+      location.replace(nextUrl);
+    }
+  }
+
+  // tabs
+  $('tab-login').addEventListener('click', function () { msg('login-msg', ''); show('login'); });
+  $('tab-register').addEventListener('click', function () { msg('register-msg', ''); show('register'); });
+
+  // login
+  $('login-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var btn = $('login-submit');
+    var username = $('login-user').value.trim();
+    var password = $('login-pass').value;
+    if (!username || !password) { msg('login-msg', '请输入用户名和密码'); return; }
+    setLoading(btn, true, '登 录');
+    api('/auth-api/login', 'POST', { username: username, password: password }).then(function (data) {
+      setLoading(btn, false, '登 录');
+      if (!data.ok) { msg('login-msg', data.error || '登录失败'); return; }
+      afterAuth(data);
+    }).catch(function () {
+      setLoading(btn, false, '登 录');
+      msg('login-msg', '网络错误，请稍后重试');
+    });
+  });
+
+  // register
+  $('register-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var btn = $('register-submit');
+    var username = $('reg-user').value.trim();
+    var password = $('reg-pass').value;
+    var password2 = $('reg-pass2').value;
+    if (!/^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$/.test(username)) {
+      msg('register-msg', '用户名需为 2-20 位中文、字母、数字或下划线'); return;
+    }
+    if (password.length < 6) { msg('register-msg', '密码至少 6 位'); return; }
+    if (password !== password2) { msg('register-msg', '两次输入的密码不一致'); return; }
+    setLoading(btn, true, '注册并绑定 QQ');
+    api('/auth-api/register', 'POST', { username: username, password: password }).then(function (data) {
+      setLoading(btn, false, '注册并绑定 QQ');
+      if (!data.ok) { msg('register-msg', data.error || '注册失败'); return; }
+      afterAuth(data);
+    }).catch(function () {
+      setLoading(btn, false, '注册并绑定 QQ');
+      msg('register-msg', '网络错误，请稍后重试');
+    });
+  });
+
+  // bind qq
+  $('bind-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var btn = $('bind-submit');
+    var qq = $('bind-qq').value.trim();
+    if (!/^[1-9][0-9]{4,11}$/.test(qq)) {
+      msg('bind-msg', 'QQ 号格式不正确（5-12 位数字，不能以 0 开头）'); return;
+    }
+    setLoading(btn, true, '绑定并进入地图');
+    api('/auth-api/bind-qq', 'POST', { qq: qq }).then(function (data) {
+      setLoading(btn, false, '绑定并进入地图');
+      if (!data.ok) { msg('bind-msg', data.error || '绑定失败'); return; }
+      msg('bind-msg', '绑定成功，正在进入地图…', 'ok');
+      location.replace(nextUrl);
+    }).catch(function () {
+      setLoading(btn, false, '绑定并进入地图');
+      msg('bind-msg', '网络错误，请稍后重试');
+    });
+  });
+
+  function logout(targetMsg) {
+    api('/auth-api/logout', 'POST', {}).then(function () {
+      currentUser = null;
+      show('login');
+      msg('login-msg', targetMsg || '已退出登录', 'ok');
+    }).catch(function () {
+      show('login');
+    });
+  }
+  $('bind-logout').addEventListener('click', function () { logout(); });
+  $('logged-logout').addEventListener('click', function () { logout(); });
+  $('logged-enter').addEventListener('click', function () { location.replace(nextUrl); });
+
+  // initial state
+  api('/auth-api/me', 'GET').then(function (data) {
+    if (data.ok && data.user) {
+      if (!data.user.qq) { showBind(data.user); }
+      else { showLogged(data.user); }
+    } else {
+      show(params.get('mode') === 'register' ? 'register' : 'login');
+    }
+  }).catch(function () {
+    show('login');
+    msg('login-msg', '无法连接认证服务，请稍后重试');
+  });
+})();
+</script>
+</body>
+</html>

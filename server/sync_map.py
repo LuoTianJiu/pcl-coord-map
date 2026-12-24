@@ -353,11 +353,15 @@ def sync_frontend() -> None:
         rel = attr.lstrip("./")
         if rel and ".." not in rel:
             refs.add(rel)
-    if "/simmc-tracker.js" not in text:
+    inject = ""
+    for src in ("/simmc-tracker.js", "/simmc-board.js"):
+        if src not in text:
+            inject += f'<script src="{src}"></script>\n'
+    if inject:
         if "</body>" in text:
-            text = text.replace("</body>", '<script src="/simmc-tracker.js"></script>\n</body>', 1)
+            text = text.replace("</body>", inject + "</body>", 1)
         else:
-            text += '\n<script src="/simmc-tracker.js"></script>\n'
+            text += "\n" + inject
     write_if_changed(ORIG_DIR / "index.html", text.encode("utf-8"))
 
     for rel in sorted(refs):

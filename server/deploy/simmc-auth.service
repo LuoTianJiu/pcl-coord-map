@@ -1,0 +1,18 @@
+[Unit]
+Description=SimMC auth + strategic board backend (FastAPI + MySQL)
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/srv/simmc-track
+ExecStart=/srv/simmc-track/venv/bin/uvicorn auth_server:app --host 127.0.0.1 --port 44568 --log-level info
+Restart=always
+RestartSec=2
+MemoryMax=160M
+StandardOutput=append:/var/log/simmc-auth.log
+StandardError=append:/var/log/simmc-auth.log
+
+[Install]
+WantedBy=multi-user.target

@@ -16,10 +16,11 @@ import sqlite3
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Header, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -32,6 +33,81 @@ DB_PATH = DATA_DIR / "positions.db"
 LAYER_PREFS_PATH = DATA_DIR / "layer-prefs.json"
 BLOCKED_PATH = DATA_DIR / "blocked-users.json"
 ADMIN_TOKEN_PATH = DATA_DIR / "admin-token.txt"
+AUTH_DB_PATH = DATA_DIR / "auth-db.json"
+SESSION_COOKIE = "simmc_session"
+_member_cache: dict[str, tuple[float, Optional[dict]]] = {}
+
+
+def _load_auth_db() -> dict:
+    cfg = {
+        "host": os.environ.get("AUTH_DB_HOST", "127.0.0.1"),
+        "port": int(os.environ.get("AUTH_DB_PORT", "3306")),
+        "user": os.environ.get("AUTH_DB_USER", "simmc"),
+        "password": os.environ.get("AUTH_DB_PASSWORD", ""),
+        "database": os.environ.get("AUTH_DB_NAME", "simmc_auth"),
+    }
+    if AUTH_DB_PATH.exists():
+        try:
+            doc = json.loads(AUTH_DB_PATH.read_text(encoding="utf-8"))
+            for k in ("host", "port", "user", "password", "database"):
+                if k in doc:
+                    cfg[k] = doc[k]
+            cfg["port"] = int(cfg["port"])
+        except Exception:
+            pass
+    return cfg
+
+
+def session_user(cookie_header: Optional[str]) -> Optional[dict]:
+    if not cookie_header:
+        return None
+    try:
+        jar = SimpleCookie()
+        jar.load(cookie_header)
+        morsel = jar.get(SESSION_COOKIE)
+        token = morsel.value if morsel else ""
+    except Exception:
+        return None
+    if not token or len(token) > 200:
+        return None
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.time()
+    cached = _member_cache.get(token_hash)
+    if cached and cached[0] > now:
+        return cached[1]
+    user = None
+    try:
+        import pymysql
+        from pymysql.cursors import DictCursor
+        cfg = _load_auth_db()
+        conn = pymysql.connect(
+            host=cfg["host"], port=cfg["port"], user=cfg["user"], password=cfg["password"],
+            database=cfg["database"], charset="utf8mb4", cursorclass=DictCursor,
+            autocommit=True, connect_timeout=3, read_timeout=5, write_timeout=5,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT u.id, u.username, u.qq, u.role FROM sessions s "
+                    "JOIN users u ON u.id = s.user_id "
+                    "WHERE s.token_hash = %s AND s.expires_at > NOW()",
+                    (token_hash,),
+                )
+                row = cur.fetchone()
+                user = dict(row) if row else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    if len(_member_cache) > 512:
+        _member_cache.clear()
+    _member_cache[token_hash] = (now + 5.0, user)
+    return user
+
+
+def is_member(cookie_header: Optional[str]) -> bool:
+    user = session_user(cookie_header)
+    return bool(user and user.get("qq") and user.get("role") in ("member", "admin"))
 
 MAX_COORD = 30_000_000
 HISTORY_PER_USER = 2000
@@ -416,6 +492,10 @@ async def post_position(p: PositionIn):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    if not is_member(ws.headers.get("cookie")):
+        await ws.accept()
+        await ws.close(code=4403)
+        return
     await ws.accept()
     await hub.add(ws)
     try:
@@ -431,8 +511,10 @@ async def websocket_endpoint(ws: WebSocket):
 
 
 @app.get("/tiles/players.json")
-async def squaremap_players():
-    """Serve tracked players in the squaremap players.json schema."""
+async def squaremap_players(request: Request):
+    """Serve tracked players in the squaremap players.json schema (members/admins only)."""
+    if not is_member(request.headers.get("cookie")):
+        return {"max": 0, "players": []}
     players = []
     for item in list(store.latest.values()):
         uid = str(item.get("user_id") or "").strip()

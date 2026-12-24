@@ -158,13 +158,16 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       handleMessage(msg);
     };
-    ws.onclose = function () { scheduleReconnect(); };
+    ws.onclose = function (ev) {
+      if (ev && ev.code === 4403) return; // not a member: no player coordinates
+      scheduleReconnect();
+    };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
   }
 
-  function start() {
+  function start(allowPlayers) {
     group = L.layerGroup().addTo(map);
-    connect();
+    if (allowPlayers) connect();
   }
 
   function boot() {
@@ -174,13 +177,21 @@
     }
     map = window.__kmap;
     L = window.L;
-    fetch('/tiles/minecraft_overworld/settings.json', { cache: 'no-cache' })
+    var scaleReady = fetch('/tiles/minecraft_overworld/settings.json', { cache: 'no-cache' })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (s) {
         if (s && s.zoom && typeof s.zoom.max === 'number') SCALE = Math.pow(2, s.zoom.max);
       })
-      .catch(function () {})
-      .then(start);
+      .catch(function () {});
+    var meReady = fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        var u = j && j.user;
+        window.__simmcRole = u ? u.role : null;
+        return !!(u && u.qq && (u.role === 'member' || u.role === 'admin'));
+      })
+      .catch(function () { return false; });
+    Promise.all([scaleReady, meReady]).then(function (res) { start(res[1]); });
   }
 
   window.__simmcTracker = {
