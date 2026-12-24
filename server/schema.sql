@@ -3,20 +3,11 @@ CREATE TABLE IF NOT EXISTS users (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     username VARCHAR(32) NOT NULL,
     password_hash VARCHAR(255) NOT NULL,
-    qq VARCHAR(16) DEFAULT NULL COMMENT 'reserved / display QQ number if available',
-    qq_openid VARCHAR(64) DEFAULT NULL COMMENT 'QQ Connect OAuth openid (official QQ identity)',
-    qq_unionid VARCHAR(64) DEFAULT NULL,
-    qq_nickname VARCHAR(64) DEFAULT NULL,
-    qq_status ENUM('none', 'approved') NOT NULL DEFAULT 'none',
-    qq_verified_at DATETIME DEFAULT NULL,
-    qq_verified_by VARCHAR(32) DEFAULT NULL,
     role ENUM('guest', 'member', 'admin') NOT NULL DEFAULT 'guest',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     last_login_at DATETIME DEFAULT NULL,
-    UNIQUE KEY uq_users_username (username),
-    UNIQUE KEY uq_users_qq (qq),
-    UNIQUE KEY uq_users_qq_openid (qq_openid)
+    UNIQUE KEY uq_users_username (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -29,16 +20,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     KEY idx_sessions_user (user_id),
     KEY idx_sessions_expires (expires_at),
     CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS oauth_states (
-    state_hash CHAR(64) PRIMARY KEY,
-    user_id INT UNSIGNED NOT NULL,
-    next_path VARCHAR(255) NOT NULL DEFAULT '/',
-    expires_at DATETIME NOT NULL,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    KEY idx_oauth_expires (expires_at),
-    CONSTRAINT fk_oauth_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS drawings (

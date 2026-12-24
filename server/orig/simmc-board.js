@@ -702,7 +702,7 @@
       var table = el('table', 'sb-table');
       var thead = document.createElement('thead');
       var hr = document.createElement('tr');
-      ['ID', '用户名', 'QQ', 'QQ 授权', '角色', '注册时间', '操作'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
+      ['ID', '用户名', '角色', '注册时间', '操作'].forEach(function (h) { hr.appendChild(el('th', null, h)); });
       thead.appendChild(hr);
       table.appendChild(thead);
       var tbody = document.createElement('tbody');
@@ -710,9 +710,6 @@
         var tr = document.createElement('tr');
         tr.appendChild(el('td', null, String(u.id)));
         tr.appendChild(el('td', null, u.username));
-        tr.appendChild(el('td', null, u.qq_nickname || '—'));
-        var qqState = u.role === 'admin' ? '管理员' : (u.qq_status === 'approved' ? '已认证' : '未认证');
-        tr.appendChild(el('td', 'sb-muted', qqState));
         var roleTd = el('td');
         roleTd.appendChild(el('span', 'sb-role-badge', ROLE_LABEL[u.role] || u.role));
         tr.appendChild(roleTd);
@@ -851,11 +848,6 @@
           return;
         }
         me = data.user;
-        var approved = !!(me.role === 'admin' || me.qq_status === 'approved');
-        if (!approved) {
-          location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search));
-          return;
-        }
         init();
       })
       .catch(function () {

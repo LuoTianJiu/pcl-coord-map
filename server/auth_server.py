@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""SimMC strategic map auth + drawing backend (MySQL + QQ Connect OAuth).
+"""SimMC strategic map auth + drawing backend (MySQL).
 
 Served under /auth-api/ by nginx -> 127.0.0.1:44568.
-Roles: guest (QQ OAuth verified) -> member (promoted by admin) -> admin.
+Roles: guest (registered) -> member (promoted by admin) -> admin.
 Guests: map yes, strategic board & live coordinates no (silent).
 """
 from __future__ import annotations
@@ -17,19 +17,16 @@ import re
 import secrets
 import sys
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 AUTH_DB_PATH = DATA_DIR / "auth-db.json"
-QQ_OAUTH_PATH = DATA_DIR / "qq-oauth.json"
 
 COOKIE_NAME = "simmc_session"
 SESSION_DAYS = 30
@@ -37,11 +34,6 @@ PBKDF2_ITERATIONS = 260_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 DRAW_KINDS = ("arrow", "line", "freehand", "emoji")
-QQ_AUTHORIZE_URL = "https://graph.qq.com/oauth2.0/authorize"
-QQ_TOKEN_URL = "https://graph.qq.com/oauth2.0/token"
-QQ_ME_URL = "https://graph.qq.com/oauth2.0/me"
-QQ_USERINFO_URL = "https://graph.qq.com/user/get_user_info"
-OAUTH_STATE_MINUTES = 10
 
 try:
     import pymysql
@@ -57,20 +49,11 @@ SCHEMA_STATEMENTS = [
         id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         username VARCHAR(32) NOT NULL,
         password_hash VARCHAR(255) NOT NULL,
-        qq VARCHAR(16) DEFAULT NULL,
-        qq_openid VARCHAR(64) DEFAULT NULL,
-        qq_unionid VARCHAR(64) DEFAULT NULL,
-        qq_nickname VARCHAR(64) DEFAULT NULL,
-        qq_status ENUM('none', 'approved') NOT NULL DEFAULT 'none',
-        qq_verified_at DATETIME DEFAULT NULL,
-        qq_verified_by VARCHAR(32) DEFAULT NULL,
         role ENUM('guest', 'member', 'admin') NOT NULL DEFAULT 'guest',
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         last_login_at DATETIME DEFAULT NULL,
-        UNIQUE KEY uq_users_username (username),
-        UNIQUE KEY uq_users_qq (qq),
-        UNIQUE KEY uq_users_qq_openid (qq_openid)
+        UNIQUE KEY uq_users_username (username)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -84,17 +67,6 @@ SCHEMA_STATEMENTS = [
         KEY idx_sessions_user (user_id),
         KEY idx_sessions_expires (expires_at),
         CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS oauth_states (
-        state_hash CHAR(64) PRIMARY KEY,
-        user_id INT UNSIGNED NOT NULL,
-        next_path VARCHAR(255) NOT NULL DEFAULT '/',
-        expires_at DATETIME NOT NULL,
-        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        KEY idx_oauth_expires (expires_at),
-        CONSTRAINT fk_oauth_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -131,8 +103,9 @@ SCHEMA_STATEMENTS = [
     """,
 ]
 
+DROP_COLUMNS = ("qq", "qq_openid", "qq_unionid", "qq_nickname", "qq_status", "qq_verified_at", "qq_verified_by")
 
-# ---------------------------------------------------------------- config / db
+
 def load_db_config() -> dict:
     cfg = {
         "host": os.environ.get("AUTH_DB_HOST", "127.0.0.1"),
@@ -153,27 +126,6 @@ def load_db_config() -> dict:
     return cfg
 
 
-def load_qq_config() -> dict:
-    cfg = {
-        "app_id": os.environ.get("QQ_APP_ID", ""),
-        "app_key": os.environ.get("QQ_APP_KEY", ""),
-        "redirect_uri": os.environ.get("QQ_REDIRECT_URI", ""),
-        "public_base": os.environ.get("PUBLIC_BASE_URL", "http://120.46.205.192:44566"),
-    }
-    try:
-        if QQ_OAUTH_PATH.exists():
-            doc = json.loads(QQ_OAUTH_PATH.read_text(encoding="utf-8"))
-            for k in cfg:
-                if k in doc and doc[k] is not None and str(doc[k]).strip() != "":
-                    cfg[k] = str(doc[k]).strip()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[auth] bad qq-oauth.json: {exc}", flush=True)
-    if not cfg["redirect_uri"]:
-        cfg["redirect_uri"] = cfg["public_base"].rstrip("/") + "/auth-api/qq/oauth/callback"
-    cfg["configured"] = bool(cfg.get("app_id") and cfg.get("app_key") and cfg.get("redirect_uri"))
-    return cfg
-
-
 def db_conn():
     if pymysql is None:
         raise RuntimeError("pymysql is not installed")
@@ -191,22 +143,13 @@ def ensure_schema() -> None:
         with conn.cursor() as cur:
             for stmt in SCHEMA_STATEMENTS:
                 cur.execute(stmt)
+            # cleanup leftover QQ binding columns / table from previous versions
             cur.execute("SHOW COLUMNS FROM users")
             cols = {row.get("Field") for row in cur.fetchall()}
-            alters = [
-                ("qq_openid", "ALTER TABLE users ADD COLUMN qq_openid VARCHAR(64) DEFAULT NULL AFTER qq"),
-                ("qq_unionid", "ALTER TABLE users ADD COLUMN qq_unionid VARCHAR(64) DEFAULT NULL AFTER qq_openid"),
-                ("qq_nickname", "ALTER TABLE users ADD COLUMN qq_nickname VARCHAR(64) DEFAULT NULL AFTER qq_unionid"),
-                ("qq_status", "ALTER TABLE users ADD COLUMN qq_status ENUM('none','approved') NOT NULL DEFAULT 'none' AFTER qq_nickname"),
-                ("qq_verified_at", "ALTER TABLE users ADD COLUMN qq_verified_at DATETIME DEFAULT NULL AFTER qq_status"),
-                ("qq_verified_by", "ALTER TABLE users ADD COLUMN qq_verified_by VARCHAR(32) DEFAULT NULL AFTER qq_verified_at"),
-            ]
-            for name, ddl in alters:
-                if name not in cols:
-                    cur.execute(ddl)
-            cur.execute("SHOW INDEX FROM users WHERE Key_name = 'uq_users_qq_openid'")
-            if not cur.fetchone():
-                cur.execute("ALTER TABLE users ADD UNIQUE KEY uq_users_qq_openid (qq_openid)")
+            for col in DROP_COLUMNS:
+                if col in cols:
+                    cur.execute(f"ALTER TABLE users DROP COLUMN {col}")
+            cur.execute("DROP TABLE IF EXISTS oauth_states")
         conn.commit()
     finally:
         conn.close()
@@ -242,14 +185,12 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 USER_COLUMNS = (
-    "id, username, qq, qq_openid, qq_unionid, qq_nickname, qq_status, "
-    "UNIX_TIMESTAMP(qq_verified_at) * 1000 AS qq_verified_ms, qq_verified_by, role, "
+    "id, username, role, "
     "UNIX_TIMESTAMP(created_at) * 1000 AS created_ms, "
     "UNIX_TIMESTAMP(last_login_at) * 1000 AS last_login_ms"
 )
 USER_COLUMNS_U = (
-    "u.id, u.username, u.qq, u.qq_openid, u.qq_unionid, u.qq_nickname, u.qq_status, "
-    "UNIX_TIMESTAMP(u.qq_verified_at) * 1000 AS qq_verified_ms, u.qq_verified_by, u.role, "
+    "u.id, u.username, u.role, "
     "UNIX_TIMESTAMP(u.created_at) * 1000 AS created_ms, "
     "UNIX_TIMESTAMP(u.last_login_at) * 1000 AS last_login_ms"
 )
@@ -274,30 +215,14 @@ def decode_json_col(value: Any) -> Any:
     return value or {}
 
 
-def user_public(row: dict, *, admin_view: bool = False) -> dict:
-    out = {
+def user_public(row: dict) -> dict:
+    return {
         "id": row.get("id"),
         "username": row.get("username"),
-        "qq_openid": row.get("qq_openid"),
-        "qq_nickname": row.get("qq_nickname"),
-        "qq_status": row.get("qq_status") or "none",
-        "qq_verified_ms": row.get("qq_verified_ms"),
-        "qq_verified_by": row.get("qq_verified_by"),
         "role": row.get("role"),
         "created_ms": row.get("created_ms"),
         "last_login_ms": row.get("last_login_ms"),
     }
-    if admin_view:
-        out["qq_unionid"] = row.get("qq_unionid")
-    return out
-
-
-def qq_verified(user: Optional[dict]) -> bool:
-    if not user:
-        return False
-    if user.get("role") == "admin":
-        return True
-    return user.get("qq_status") == "approved" and bool(user.get("qq_openid"))
 
 
 def drawing_public(row: dict) -> dict:
@@ -348,12 +273,10 @@ def current_user(request: Request) -> Optional[dict]:
         conn.close()
 
 
-def require_user(request: Request, *, need_qq: bool = True, roles: Optional[tuple] = None) -> dict:
+def require_user(request: Request, *, roles: Optional[tuple] = None) -> dict:
     user = current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="请先登录")
-    if need_qq and not qq_verified(user):
-        raise HTTPException(status_code=403, detail="请先通过 QQ 官方授权验证")
     if roles and user.get("role") not in roles:
         raise HTTPException(status_code=403, detail="仅成员及以上可查看" if roles == ("member", "admin") else "权限不足")
     return user
@@ -388,15 +311,6 @@ def err(status: int, message: str) -> JSONResponse:
     return JSONResponse({"ok": False, "error": message}, status_code=status)
 
 
-def safe_next(value: Optional[str]) -> str:
-    if not value or not isinstance(value, str):
-        return "/"
-    value = value.strip()
-    if not value.startswith("/") or value.startswith("//") or "\r" in value or "\n" in value:
-        return "/"
-    return value[:255]
-
-
 class RegisterIn(BaseModel):
     username: str
     password: str
@@ -415,57 +329,6 @@ class PasswordIn(BaseModel):
 class RoleIn(BaseModel):
     user_id: int
     role: str
-
-
-# ---------------------------------------------------------------- qq oauth helpers
-def _http_json_or_query(url: str, timeout: int = 10) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "simmc-auth/1.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as res:
-        raw = res.read().decode("utf-8", "ignore")
-    text = raw.strip()
-    m = re.match(r"^callback\s*\(\s*(\{.*\})\s*\)\s*;?$", text, re.S)
-    if m:
-        text = m.group(1)
-    try:
-        data = json.loads(text)
-        if isinstance(data, dict):
-            return data
-    except Exception:  # noqa: BLE001
-        pass
-    parsed = urllib.parse.parse_qs(text)
-    return {k: v[0] for k, v in parsed.items() if v}
-
-
-def qq_exchange_code(cfg: dict, code: str) -> dict:
-    """Exchange QQ Connect authorization code -> openid + nickname."""
-    params = urllib.parse.urlencode({
-        "grant_type": "authorization_code",
-        "client_id": cfg["app_id"],
-        "client_secret": cfg["app_key"],
-        "code": code,
-        "redirect_uri": cfg["redirect_uri"],
-        "fmt": "json",
-    })
-    token_doc = _http_json_or_query(f"{QQ_TOKEN_URL}?{params}")
-    access_token = token_doc.get("access_token") or ""
-    if not access_token:
-        raise RuntimeError(f"token exchange failed: {token_doc.get('error_description') or token_doc}")
-    me_params = urllib.parse.urlencode({"access_token": access_token, "fmt": "json"})
-    me_doc = _http_json_or_query(f"{QQ_ME_URL}?{me_params}")
-    openid = str(me_doc.get("openid") or "")
-    if not openid:
-        raise RuntimeError(f"openid missing: {me_doc}")
-    unionid = str(me_doc.get("unionid") or "")
-    info_params = urllib.parse.urlencode({
-        "access_token": access_token,
-        "oauth_consumer_key": cfg["app_id"],
-        "openid": openid,
-    })
-    info_doc = _http_json_or_query(f"{QQ_USERINFO_URL}?{info_params}")
-    nickname = ""
-    if str(info_doc.get("ret")) == "0":
-        nickname = str(info_doc.get("nickname") or "")
-    return {"openid": openid, "unionid": unionid, "nickname": nickname}
 
 
 # ---------------------------------------------------------------- app
@@ -489,7 +352,7 @@ def health():
             conn.close()
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-    return {"ok": True, "mysql": version, "qq_oauth": load_qq_config()["configured"]}
+    return {"ok": True, "mysql": version}
 
 
 @app.get("/auth-api/nginx-auth")
@@ -498,7 +361,7 @@ def nginx_auth(request: Request):
         user = current_user(request)
     except Exception:  # noqa: BLE001
         return Response(status_code=401)
-    if not user or not qq_verified(user):
+    if not user:
         return Response(status_code=401)
     return Response(status_code=204)
 
@@ -508,7 +371,7 @@ def me(request: Request):
     user = current_user(request)
     if not user:
         return err(401, "未登录")
-    return {"ok": True, "user": user, "qq_oauth_configured": load_qq_config()["configured"]}
+    return {"ok": True, "user": user}
 
 
 @app.post("/auth-api/register")
@@ -534,11 +397,10 @@ def register(body: RegisterIn, request: Request, response: Response):
         conn.commit()
         set_session_cookie(response, token)
         user = {
-            "id": uid, "username": username, "qq_nickname": None, "qq_status": "none",
-            "qq_verified_ms": None, "qq_verified_by": None, "role": "guest",
+            "id": uid, "username": username, "role": "guest",
             "created_ms": int(time.time() * 1000), "last_login_ms": None,
         }
-        return {"ok": True, "user": user, "needs_qq": True}
+        return {"ok": True, "user": user}
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         return err(500, f"注册失败：{exc}")
@@ -563,9 +425,7 @@ def login(body: LoginIn, request: Request, response: Response):
         conn.commit()
         set_session_cookie(response, token)
         row["last_login_ms"] = int(time.time() * 1000)
-        user = user_public(row)
-        return {"ok": True, "user": user, "needs_qq": not qq_verified(user),
-                "qq_oauth_configured": load_qq_config()["configured"]}
+        return {"ok": True, "user": user_public(row)}
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         return err(500, f"登录失败：{exc}")
@@ -594,7 +454,7 @@ def logout(request: Request, response: Response):
 
 @app.post("/auth-api/change-password")
 def change_password(body: PasswordIn, request: Request):
-    user = require_user(request, need_qq=False)
+    user = require_user(request)
     if len(body.new_password) < 6 or len(body.new_password) > 72:
         return err(400, "新密码长度需为 6-72 位")
     conn = db_conn()
@@ -613,108 +473,6 @@ def change_password(body: PasswordIn, request: Request):
         return err(500, str(exc))
     finally:
         conn.close()
-
-
-# ---------------------------------------------------------------- QQ Connect OAuth
-@app.get("/auth-api/qq/oauth/start")
-def qq_oauth_start(request: Request, next: str = Query(default="/")):
-    user = current_user(request)
-    if not user:
-        return RedirectResponse("/login?next=" + urllib.parse.quote(safe_next(next), safe=""), status_code=302)
-    if user.get("role") != "admin" and qq_verified(user):
-        return RedirectResponse(safe_next(next), status_code=302)
-    cfg = load_qq_config()
-    if not cfg["configured"]:
-        return RedirectResponse("/login?qq_error=not_configured", status_code=302)
-    state = secrets.token_urlsafe(32)
-    state_hash = sha256_hex(state)
-    conn = db_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM oauth_states WHERE expires_at < NOW()")
-            cur.execute(
-                "INSERT INTO oauth_states(state_hash, user_id, next_path, expires_at) "
-                "VALUES (%s, %s, %s, DATE_ADD(NOW(), INTERVAL %s MINUTE))",
-                (state_hash, user["id"], safe_next(next), OAUTH_STATE_MINUTES),
-            )
-        conn.commit()
-    except Exception as exc:  # noqa: BLE001
-        conn.rollback()
-        print(f"[qq-oauth] state store failed: {exc}", flush=True)
-        return RedirectResponse("/login?qq_error=failed", status_code=302)
-    finally:
-        conn.close()
-    query = urllib.parse.urlencode({
-        "response_type": "code",
-        "client_id": cfg["app_id"],
-        "redirect_uri": cfg["redirect_uri"],
-        "state": state,
-        "scope": "get_user_info",
-    })
-    return RedirectResponse(f"{QQ_AUTHORIZE_URL}?{query}", status_code=302)
-
-
-def _oauth_fail(reason: str) -> RedirectResponse:
-    return RedirectResponse("/login?qq_error=" + urllib.parse.quote(reason), status_code=302)
-
-
-@app.get("/auth-api/qq/oauth/callback")
-def qq_oauth_callback(request: Request, code: str = Query(default=""), state: str = Query(default="")):
-    if not state or len(state) > 200:
-        return _oauth_fail("state")
-    state_hash = sha256_hex(state)
-    conn = db_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT user_id, next_path FROM oauth_states WHERE state_hash = %s AND expires_at > NOW()",
-                (state_hash,),
-            )
-            st = cur.fetchone()
-            cur.execute("DELETE FROM oauth_states WHERE state_hash = %s", (state_hash,))
-        conn.commit()
-    except Exception as exc:  # noqa: BLE001
-        conn.rollback()
-        print(f"[qq-oauth] state lookup failed: {exc}", flush=True)
-        return _oauth_fail("state")
-    finally:
-        conn.close()
-    if not st:
-        return _oauth_fail("state")
-    if not code:
-        return _oauth_fail("denied")
-    cfg = load_qq_config()
-    if not cfg["configured"]:
-        return _oauth_fail("not_configured")
-    try:
-        info = qq_exchange_code(cfg, code)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[qq-oauth] exchange failed: {exc}", flush=True)
-        return _oauth_fail("failed")
-    openid = info["openid"].strip()
-    if not openid or len(openid) > 64:
-        return _oauth_fail("failed")
-    nickname = (info.get("nickname") or "").strip()[:64]
-    unionid = (info.get("unionid") or "").strip()[:64]
-    conn = db_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id FROM users WHERE qq_openid = %s AND id <> %s", (openid, st["user_id"]))
-            if cur.fetchone():
-                return _oauth_fail("already_bound")
-            cur.execute(
-                "UPDATE users SET qq_openid = %s, qq_unionid = %s, qq_nickname = %s, "
-                "qq_status = 'approved', qq_verified_at = NOW(), qq_verified_by = 'qq-oauth' WHERE id = %s",
-                (openid, unionid or None, nickname or None, st["user_id"]),
-            )
-        conn.commit()
-    except Exception as exc:  # noqa: BLE001
-        conn.rollback()
-        print(f"[qq-oauth] save failed: {exc}", flush=True)
-        return _oauth_fail("failed")
-    finally:
-        conn.close()
-    return RedirectResponse(safe_next(st.get("next_path") or "/"), status_code=302)
 
 
 # ---------------------------------------------------------------- drawings
@@ -783,8 +541,7 @@ async def _read_json(request: Request) -> Any:
 
 @app.get("/auth-api/drawings")
 def list_drawings(request: Request):
-    # strategic board is member/admin only; guests cannot see its content
-    require_user(request, need_qq=True, roles=("member", "admin"))
+    require_user(request, roles=("member", "admin"))
     conn = db_conn()
     try:
         with conn.cursor() as cur:
@@ -797,7 +554,7 @@ def list_drawings(request: Request):
 
 @app.post("/auth-api/drawings")
 async def create_drawing(request: Request):
-    user = require_user(request, need_qq=True, roles=("member", "admin"))
+    user = require_user(request, roles=("member", "admin"))
     payload = await _read_json(request)
     clean, problem = validate_drawing(payload)
     if problem:
@@ -833,7 +590,7 @@ async def create_drawing(request: Request):
 
 @app.delete("/auth-api/drawings/{drawing_id}")
 def delete_drawing(drawing_id: int, request: Request):
-    user = require_user(request, need_qq=True, roles=("member", "admin"))
+    user = require_user(request, roles=("member", "admin"))
     conn = db_conn()
     try:
         with conn.cursor() as cur:
@@ -861,7 +618,7 @@ def delete_drawing(drawing_id: int, request: Request):
 
 @app.get("/auth-api/drawings/logs")
 def drawing_logs(request: Request, limit: int = Query(default=100, ge=1, le=500)):
-    user = require_user(request, need_qq=True, roles=("member", "admin"))
+    user = require_user(request, roles=("member", "admin"))
     conn = db_conn()
     try:
         with conn.cursor() as cur:
@@ -879,20 +636,20 @@ def drawing_logs(request: Request, limit: int = Query(default=100, ge=1, le=500)
 # ---------------------------------------------------------------- admin
 @app.get("/auth-api/admin/users")
 def admin_users(request: Request):
-    require_user(request, need_qq=False, roles=("admin",))
+    require_user(request, roles=("admin",))
     conn = db_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(f"SELECT {USER_COLUMNS} FROM users ORDER BY id ASC")
             rows = cur.fetchall()
-        return {"ok": True, "users": [user_public(r, admin_view=True) for r in rows]}
+        return {"ok": True, "users": [user_public(r) for r in rows]}
     finally:
         conn.close()
 
 
 @app.post("/auth-api/admin/set-role")
 def admin_set_role(body: RoleIn, request: Request):
-    admin = require_user(request, need_qq=False, roles=("admin",))
+    admin = require_user(request, roles=("admin",))
     role = body.role.strip()
     if role not in ("guest", "member"):
         return err(400, "只能设置为游客或成员")
@@ -911,7 +668,7 @@ def admin_set_role(body: RoleIn, request: Request):
             cur.execute(f"SELECT {USER_COLUMNS} FROM users WHERE id = %s", (target["id"],))
             updated = cur.fetchone()
         conn.commit()
-        return {"ok": True, "user": user_public(updated, admin_view=True)}
+        return {"ok": True, "user": user_public(updated)}
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         return err(500, str(exc))

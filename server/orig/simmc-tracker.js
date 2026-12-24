@@ -178,8 +178,7 @@
       .then(function (j) {
         var u = j && j.user;
         window.__simmcRole = u ? u.role : null;
-        var approved = !!(u && (u.role === 'admin' || u.qq_status === 'approved'));
-        return !!(approved && (u.role === 'member' || u.role === 'admin'));
+        return !!(u && (u.role === 'member' || u.role === 'admin'));
       })
       .catch(function () { return false; });
   }

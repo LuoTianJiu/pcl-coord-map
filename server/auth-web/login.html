@@ -202,13 +202,13 @@
           <button class="btn btn-primary" id="login-submit" type="submit">登 录</button>
         </form>
         <div class="divider"></div>
-        <div class="note">注册后需通过 QQ 官方授权验证本人 QQ 身份，验证通过后即可进入地图。</div>
+        <div class="note">使用用户名和密码登录或注册。</div>
       </div>
 
       <!-- REGISTER -->
       <div class="view" id="view-register" hidden>
         <h2>创建账号</h2>
-        <p class="sub">注册完成后需要绑定 QQ，绑定后角色为「游客」。</p>
+        <p class="sub">注册后即可进入地图。</p>
         <div class="msg" id="register-msg"></div>
         <form id="register-form" autocomplete="off">
           <div class="field">
@@ -229,26 +229,8 @@
               <button type="button" class="eye" data-target="reg-pass2">显示</button>
             </div>
           </div>
-          <button class="btn btn-primary" id="register-submit" type="submit">注册并验证 QQ</button>
+          <button class="btn btn-primary" id="register-submit" type="submit">注 册</button>
         </form>
-      </div>
-
-      <!-- BIND QQ -->
-      <div class="view" id="view-bind" hidden>
-        <div class="steps">
-          <div class="step on">1. 注册 / 登录</div>
-          <div class="step on">2. QQ 官方授权</div>
-          <div class="step">3. 进入地图</div>
-        </div>
-        <h2>验证 QQ 身份</h2>
-        <p class="sub" id="bind-sub">将跳转到 QQ 官方授权页面（QQ 互联）验证你的 QQ 身份，验证通过后自动返回并进入地图。</p>
-        <div class="msg" id="bind-msg"></div>
-        <div class="field">
-          <div class="hint" style="margin:0 0 12px">当前账号：<span id="bind-user"></span></div>
-        </div>
-        <a class="btn btn-primary btn-link" id="bind-oauth" href="/auth-api/qq/oauth/start?next=%2F">使用 QQ 授权验证身份</a>
-        <div style="height:10px"></div>
-        <button class="btn btn-ghost" type="button" id="bind-logout">退出登录</button>
       </div>
 
       <!-- LOGGED IN -->
@@ -284,7 +266,7 @@
 
   function $(id) { return document.getElementById(id); }
   function show(view) {
-    ['login', 'register', 'bind', 'logged'].forEach(function (v) {
+    ['login', 'register', 'logged'].forEach(function (v) {
       $('view-' + v).hidden = v !== view;
     });
     $('tabs').style.display = (view === 'login' || view === 'register') ? '' : 'none';
@@ -326,38 +308,6 @@
     });
   });
 
-  var QQ_ERRORS = {
-    not_configured: 'QQ 互联尚未配置（缺少 AppID / AppKey 或回调地址），请联系管理员在服务器 data/qq-oauth.json 中填写后重试。',
-    denied: '你已取消 QQ 授权，请重新点击授权。',
-    state: 'QQ 授权状态已失效，请重新点击授权。',
-    failed: 'QQ 授权验证失败，请稍后重试。',
-    already_bound: '该 QQ 已绑定其他账号，请联系管理员处理。'
-  };
-  var qqOauthConfigured = true;
-  var bindNotice = '';
-
-  function qqApproved(user) {
-    return !!(user && (user.role === 'admin' || user.qq_status === 'approved'));
-  }
-
-  function showBind(user, notice) {
-    currentUser = user;
-    show('bind');
-    $('bind-user').textContent = user.username;
-    var link = $('bind-oauth');
-    link.href = '/auth-api/qq/oauth/start?next=' + encodeURIComponent(nextUrl);
-    var errKey = params.get('qq_error');
-    if (errKey) {
-      msg('bind-msg', QQ_ERRORS[errKey] || 'QQ 授权失败，请重试。');
-    } else if (!qqOauthConfigured) {
-      msg('bind-msg', QQ_ERRORS.not_configured);
-    } else if (notice) {
-      msg('bind-msg', notice, 'ok');
-    } else {
-      msg('bind-msg', '');
-    }
-  }
-
   function showLogged(user) {
     currentUser = user;
     show('logged');
@@ -365,20 +315,13 @@
     $('logged-role').textContent = ROLE_LABEL[user.role] || user.role;
     $('logged-role').className = 'role-tag role-' + user.role;
     $('logged-avatar').textContent = user.username.slice(0, 1).toUpperCase();
-    var qqText = user.qq_nickname ? ('QQ：' + user.qq_nickname + '（官方授权已验证）') : (user.role === 'admin' ? 'QQ：管理员账号' : 'QQ：未验证');
-    $('logged-meta').textContent = qqText + ' · 角色：' + (ROLE_LABEL[user.role] || user.role);
+    $('logged-meta').textContent = '角色：' + (ROLE_LABEL[user.role] || user.role);
   }
 
   function afterAuth(data) {
-    var user = data.user;
     msg('login-msg', '');
     msg('register-msg', '');
-    if (!qqApproved(user)) {
-      showBind(user, bindNotice || (data.needs_qq ? '' : ''));
-      bindNotice = '';
-    } else {
-      location.replace(nextUrl);
-    }
+    location.replace(nextUrl);
   }
 
   // tabs
@@ -415,14 +358,13 @@
     }
     if (password.length < 6) { msg('register-msg', '密码至少 6 位'); return; }
     if (password !== password2) { msg('register-msg', '两次输入的密码不一致'); return; }
-    setLoading(btn, true, '注册并验证 QQ');
+    setLoading(btn, true, '注 册');
     api('/auth-api/register', 'POST', { username: username, password: password }).then(function (data) {
-      setLoading(btn, false, '注册并验证 QQ');
+      setLoading(btn, false, '注 册');
       if (!data.ok) { msg('register-msg', data.error || '注册失败'); return; }
-      bindNotice = '注册成功，请点击下方按钮，通过 QQ 官方授权验证本人 QQ。';
       afterAuth(data);
     }).catch(function () {
-      setLoading(btn, false, '注册并验证 QQ');
+      setLoading(btn, false, '注 册');
       msg('register-msg', '网络错误，请稍后重试');
     });
   });
@@ -436,21 +378,15 @@
       show('login');
     });
   }
-  $('bind-logout').addEventListener('click', function () { logout(); });
   $('logged-logout').addEventListener('click', function () { logout(); });
   $('logged-enter').addEventListener('click', function () { location.replace(nextUrl); });
 
   // initial state
   api('/auth-api/me', 'GET').then(function (data) {
     if (data.ok && data.user) {
-      qqOauthConfigured = data.qq_oauth_configured !== false;
-      if (qqApproved(data.user)) { showLogged(data.user); }
-      else { showBind(data.user); }
+      showLogged(data.user);
     } else {
-      qqOauthConfigured = false;
-      var errKey = params.get('qq_error');
       show(params.get('mode') === 'register' ? 'register' : 'login');
-      if (errKey) msg('login-msg', QQ_ERRORS[errKey] || 'QQ 授权失败，请重试。');
     }
   }).catch(function () {
     show('login');
