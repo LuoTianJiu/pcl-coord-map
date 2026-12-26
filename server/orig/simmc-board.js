@@ -16,6 +16,10 @@
   var drawings = [];
   var signature = '';
   var pollTimer = null;
+  var drawingsFetching = false;
+  var drawingsFetchQueued = false;
+  var syncFailures = 0;
+  var guestPolling = false;
   var tool = null;
   var draft = [];
   var strokeActive = false;
@@ -48,6 +52,7 @@
     '.sb-panel.collapsed .sb-body{display:none}',
     '.sb-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 11px;background:rgba(255,255,255,.045);cursor:pointer;user-select:none;font-weight:700;letter-spacing:.03em}',
     '.sb-head .sb-arrow{color:#9fb0c2;font-size:11px;font-weight:400}',
+    '.sb-head .sb-sync{margin-left:auto;font-size:10.5px;font-weight:500;color:#ffb74d;white-space:nowrap}',
     '.sb-body{padding:10px 11px 12px;max-height:calc(100vh - 170px);overflow:auto}',
     '.sb-tools{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:9px}',
     '.sb-tools button{appearance:none;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);color:#dce5ee;border-radius:8px;padding:7px 2px;font:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}',
@@ -170,13 +175,17 @@
     toastTimer = setTimeout(function () { box.classList.remove('show'); }, 2400);
   }
 
-  function api(path, method, body) {
+  function api(path, method, body, timeoutMs) {
+    var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs || 8000) : null;
     var opts = { method: method || 'GET', credentials: 'same-origin', cache: 'no-store', headers: { 'Accept': 'application/json' } };
+    if (controller) opts.signal = controller.signal;
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
     return fetch(path, opts).then(function (res) {
+      if (timer) clearTimeout(timer);
       return res.json().catch(function () { return { ok: false, error: '服务器返回异常（' + res.status + '）' }; }).then(function (data) {
         data._status = res.status;
         if (res.status === 401) {
@@ -184,6 +193,9 @@
         }
         return data;
       });
+    }).catch(function () {
+      if (timer) clearTimeout(timer);
+      return { ok: false, error: '请求超时，稍后自动重试', _timeout: true };
     });
   }
 
@@ -569,10 +581,33 @@
     });
   }
 
+  function updateSyncBadge() {
+    if (!els.sync) return;
+    els.sync.textContent = syncFailures >= 2 ? '同步异常，重试中' : '';
+  }
+
   function fetchDrawings(force) {
     if (!isMember()) return Promise.resolve();
-    return api('/auth-api/drawings').then(function (data) {
-      if (!data.ok) return;
+    if (drawingsFetching) {
+      if (force) drawingsFetchQueued = true;
+      return Promise.resolve();
+    }
+    drawingsFetching = true;
+    var done = function () {
+      drawingsFetching = false;
+      if (drawingsFetchQueued) {
+        drawingsFetchQueued = false;
+        fetchDrawings(true);
+      }
+    };
+    return api('/auth-api/drawings', 'GET', undefined, 7000).then(function (data) {
+      if (!data.ok) {
+        syncFailures += 1;
+        updateSyncBadge();
+        return;
+      }
+      syncFailures = 0;
+      updateSyncBadge();
       var next = data.drawings || [];
       var sig = JSON.stringify(next);
       if (!force && sig === signature) return;
@@ -580,7 +615,10 @@
       drawings = next;
       renderDrawings();
       renderList();
-    }).catch(function () {});
+    }).catch(function () {
+      syncFailures += 1;
+      updateSyncBadge();
+    }).then(done);
   }
 
   function submitDrawing(payload) {
@@ -950,6 +988,9 @@
     panel.id = 'sb-panel';
     var head = el('div', 'sb-head');
     head.appendChild(el('span', null, '战略板'));
+    var syncEl = el('span', 'sb-sync', '');
+    head.appendChild(syncEl);
+    els.sync = syncEl;
     var arrow = el('span', 'sb-arrow', '收起 ▾');
     head.appendChild(arrow);
     head.addEventListener('click', function () {
@@ -1561,19 +1602,22 @@
 
       loadParcelData();
       fetchDrawings(true);
-      pollTimer = setInterval(function () { fetchDrawings(false); }, 4000);
+      pollTimer = setInterval(function () {
+        if (!document.hidden) fetchDrawings(false);
+      }, 4000);
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) fetchDrawings(true);
+      });
+      window.addEventListener('online', function () { fetchDrawings(true); });
     } else {
       // guest: stay quiet, no strategic board UI/content; silently pick up a promotion after reload
       pollTimer = setInterval(function () {
-        fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (data) {
-            var u = data && data.user;
-            if (u && (!!u.can_draw !== !!me.can_draw || !!u.can_view_coords !== !!me.can_view_coords)) {
-              location.reload();
-            }
-          }).catch(function () {});
+        if (!document.hidden) pollGuestMe();
       }, 12000);
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) pollGuestMe();
+      });
+      window.addEventListener('online', pollGuestMe);
     }
 
     window.__simmcBoard = {
@@ -1587,6 +1631,58 @@
     };
   }
 
+  function pollGuestMe() {
+    if (guestPolling || !me || isMember()) return;
+    guestPolling = true;
+    api('/auth-api/me', 'GET', undefined, 7000).then(function (data) {
+      var u = data && data.user;
+      if (u && (!!u.can_draw !== !!me.can_draw || !!u.can_view_coords !== !!me.can_view_coords || !!u.disabled !== !!me.disabled)) {
+        location.reload();
+      }
+    }).then(function () { guestPolling = false; });
+  }
+
+  var bootLoading = false;
+  var initialized = false;
+  function fetchMeForBoot() {
+    if (bootLoading) return;
+    bootLoading = true;
+    var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, 8000) : null;
+    var opts = { cache: 'no-store', credentials: 'same-origin' };
+    if (controller) opts.signal = controller.signal;
+    fetch('/auth-api/me', opts)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        if (r.status === 401) {
+          bootLoading = false;
+          location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search));
+          return null;
+        }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        if (data === null) return;
+        bootLoading = false;
+        if (!data || !data.user) {
+          location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search));
+          return;
+        }
+        if (initialized) return;
+        initialized = true;
+        me = data.user;
+        init();
+      })
+      .catch(function () {
+        if (timer) clearTimeout(timer);
+        if (initialized) return;
+        // Backend briefly unavailable: stay on the page and retry instead of
+        // bouncing a logged-in user to the login screen.
+        setTimeout(function () { bootLoading = false; fetchMeForBoot(); }, 1800);
+      });
+  }
+
   function boot() {
     if (!window.__kmap || !window.L) {
       setTimeout(boot, 150);
@@ -1594,19 +1690,7 @@
     }
     map = window.__kmap;
     L = window.L;
-    fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (data) {
-        if (!data || !data.user) {
-          location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search));
-          return;
-        }
-        me = data.user;
-        init();
-      })
-      .catch(function () {
-        location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search));
-      });
+    fetchMeForBoot();
   }
 
   boot();

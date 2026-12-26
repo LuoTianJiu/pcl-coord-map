@@ -26,6 +26,11 @@
   var L = null;
   var group = null;
   var users = new Map();
+  var allowPlayers = false;
+  var started = false;
+  var lastMsgAt = 0;
+  var wsGen = 0;
+  var fallbackBusy = false;
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -140,52 +145,186 @@
   var reconnectTimer = null;
 
   function scheduleReconnect() {
+    if (!allowPlayers) return;
+    if (reconnectTimer) return;
     retry = Math.min(retry + 1, 6);
-    clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connect, Math.min(1000 * Math.pow(2, retry), 15000));
+    var delay = Math.min(1000 * Math.pow(2, retry), 15000);
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      connect();
+    }, delay);
   }
 
   function connect() {
+    if (!allowPlayers) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws) {
+      var old = ws;
+      ws = null;
+      old.onopen = old.onmessage = old.onclose = old.onerror = null;
+      try { old.close(); } catch (e) {}
+    }
+    var socket;
     try {
-      ws = new WebSocket(WS_URL);
+      socket = new WebSocket(WS_URL);
     } catch (e) {
       scheduleReconnect();
       return;
     }
-    ws.onopen = function () { retry = 0; };
-    ws.onmessage = function (ev) {
+    ws = socket;
+    lastMsgAt = Date.now();
+    var connectTimer = setTimeout(function () {
+      if (ws === socket && socket.readyState === 0) {
+        ws = null;
+        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+        try { socket.close(); } catch (e) {}
+        scheduleReconnect();
+      }
+    }, 8000);
+    socket.onopen = function () {
+      if (ws !== socket) return;
+      clearTimeout(connectTimer);
+      retry = 0;
+      lastMsgAt = Date.now();
+    };
+    socket.onmessage = function (ev) {
+      if (ws !== socket) return;
+      lastMsgAt = Date.now();
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       handleMessage(msg);
     };
-    ws.onclose = function (ev) {
+    socket.onclose = function (ev) {
+      if (ws !== socket) return;
+      clearTimeout(connectTimer);
+      ws = null;
       if (ev && ev.code === 4403) {
         // role check may have raced a fresh promotion; re-check quietly then retry
-        clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(function () {
-          checkAllowed().then(function (ok) { if (ok) connect(); });
-        }, 2500);
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        var recheck = function () {
+          checkAllowed().then(function (res) {
+            if (res && res.ok && res.allowed) connect();
+            else if (res && res.ok && !res.allowed) { /* permission revoked: stay disconnected */ }
+            else if (!reconnectTimer) {
+              reconnectTimer = setTimeout(function () { reconnectTimer = null; recheck(); }, 3000);
+            }
+          });
+        };
+        reconnectTimer = setTimeout(function () { reconnectTimer = null; recheck(); }, 2500);
         return;
       }
       scheduleReconnect();
     };
-    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+    socket.onerror = function () {
+      if (ws !== socket) return;
+      try { socket.close(); } catch (e) {}
+    };
+  }
+
+  function reconcilePlayers(list) {
+    var seen = {};
+    (list || []).forEach(function (p) {
+      if (!p || !p.name) return;
+      var name = String(p.name);
+      seen[name] = true;
+      applyUpdate({ user_id: name, x: p.x, y: p.y, z: p.z });
+    });
+    users.forEach(function (v, k) {
+      if (!seen[k]) removeUser(k);
+    });
+  }
+
+  function syncViaRest() {
+    if (!allowPlayers || fallbackBusy) return;
+    fallbackBusy = true;
+    var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, 6000) : null;
+    var opts = { cache: 'no-store', credentials: 'same-origin' };
+    if (controller) opts.signal = controller.signal;
+    fetch('/tiles/players.json', opts)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r.ok ? r.json() : null;
+      })
+      .then(function (data) {
+        if (data && Array.isArray(data.players) && users && allowPlayers) reconcilePlayers(data.players);
+      })
+      .catch(function () { if (timer) clearTimeout(timer); })
+      .then(function () { fallbackBusy = false; });
+  }
+
+  function watchdogTick() {
+    if (!allowPlayers) return;
+    var stale = ws && ws.readyState === 1 && (Date.now() - lastMsgAt > 40000);
+    if (stale) {
+      // Half-open socket: server pings every 20s, so silence means the stream is dead.
+      var old = ws;
+      ws = null;
+      old.onopen = old.onmessage = old.onclose = old.onerror = null;
+      try { old.close(); } catch (e) {}
+      connect();
+      return;
+    }
+    if ((!ws || ws.readyState === 3) && !reconnectTimer) scheduleReconnect();
   }
 
   function checkAllowed() {
-    return fetch('/auth-api/me', { cache: 'no-store', credentials: 'same-origin' })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (j) {
-        var u = j && j.user;
-        window.__simmcRole = u ? u.role : null;
-        return !!(u && !u.disabled && u.can_view_coords);
+    var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, 7000) : null;
+    var opts = { cache: 'no-store', credentials: 'same-origin' };
+    if (controller) opts.signal = controller.signal;
+    return fetch('/auth-api/me', opts)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        if (r.status === 401) return { ok: true, allowed: false, user: null };
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json().then(function (j) {
+          var u = j && j.user;
+          window.__simmcRole = u ? u.role : null;
+          return { ok: true, allowed: !!(u && !u.disabled && u.can_view_coords), user: u || null };
+        });
       })
-      .catch(function () { return false; });
+      .catch(function () {
+        if (timer) clearTimeout(timer);
+        return { ok: false, allowed: false, user: null };
+      });
   }
 
-  function start(allowPlayers) {
+  function start(allowed) {
+    if (started) return;
+    started = true;
+    allowPlayers = !!allowed;
     group = L.layerGroup().addTo(map);
-    if (allowPlayers) connect();
+    if (!allowPlayers) return;
+    connect();
+    syncViaRest();
+    setInterval(watchdogTick, 5000);
+    setInterval(function () {
+      if (!document.hidden) syncViaRest();
+    }, 10000);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) return;
+      if (!ws || ws.readyState === 2 || ws.readyState === 3) connect();
+      syncViaRest();
+    });
+    window.addEventListener('online', function () {
+      if (!ws || ws.readyState === 2 || ws.readyState === 3) connect();
+      syncViaRest();
+    });
+    window.addEventListener('pageshow', function () {
+      if (!ws || ws.readyState === 2 || ws.readyState === 3) connect();
+      syncViaRest();
+    });
+  }
+
+  function waitAuth() {
+    checkAllowed().then(function (res) {
+      if (!res || !res.ok) {
+        setTimeout(waitAuth, 2000);
+        return;
+      }
+      start(res.allowed);
+    });
   }
 
   function boot() {
@@ -195,14 +334,13 @@
     }
     map = window.__kmap;
     L = window.L;
-    var scaleReady = fetch('/tiles/minecraft_overworld/settings.json', { cache: 'no-cache' })
+    fetch('/tiles/minecraft_overworld/settings.json', { cache: 'no-cache' })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (s) {
         if (s && s.zoom && typeof s.zoom.max === 'number') SCALE = Math.pow(2, s.zoom.max);
       })
-      .catch(function () {});
-    var meReady = checkAllowed();
-    Promise.all([scaleReady, meReady]).then(function (res) { start(res[1]); });
+      .catch(function () {})
+      .then(waitAuth);
   }
 
   window.__simmcTracker = {

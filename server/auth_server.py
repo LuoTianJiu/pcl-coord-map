@@ -167,7 +167,7 @@ def db_conn():
     return pymysql.connect(
         host=cfg["host"], port=cfg["port"], user=cfg["user"], password=cfg["password"],
         database=cfg["database"], charset="utf8mb4", cursorclass=DictCursor,
-        autocommit=False, connect_timeout=5, read_timeout=10, write_timeout=10,
+        autocommit=False, connect_timeout=3, read_timeout=7, write_timeout=7,
     )
 
 

@@ -35,10 +35,16 @@ BLOCKED_PATH = DATA_DIR / "blocked-users.json"
 ADMIN_TOKEN_PATH = DATA_DIR / "admin-token.txt"
 AUTH_DB_PATH = DATA_DIR / "auth-db.json"
 SESSION_COOKIE = "simmc_session"
-_member_cache: dict[str, tuple[float, Optional[dict]]] = {}
+_member_cache: dict[str, tuple[float, float, Optional[dict]]] = {}
+_auth_db_cache: Optional[dict] = None
+SESSION_CACHE_TTL = 3.0
+SESSION_STALE_TTL = 45.0
 
 
 def _load_auth_db() -> dict:
+    global _auth_db_cache
+    if _auth_db_cache is not None:
+        return _auth_db_cache
     cfg = {
         "host": os.environ.get("AUTH_DB_HOST", "127.0.0.1"),
         "port": int(os.environ.get("AUTH_DB_PORT", "3306")),
@@ -55,6 +61,7 @@ def _load_auth_db() -> dict:
             cfg["port"] = int(cfg["port"])
         except Exception:
             pass
+    _auth_db_cache = cfg
     return cfg
 
 
@@ -74,7 +81,7 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
     now = time.time()
     cached = _member_cache.get(token_hash)
     if cached and cached[0] > now:
-        return cached[1]
+        return cached[2]
     user = None
     try:
         import pymysql
@@ -83,7 +90,7 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
         conn = pymysql.connect(
             host=cfg["host"], port=cfg["port"], user=cfg["user"], password=cfg["password"],
             database=cfg["database"], charset="utf8mb4", cursorclass=DictCursor,
-            autocommit=True, connect_timeout=3, read_timeout=5, write_timeout=5,
+            autocommit=True, connect_timeout=2, read_timeout=3, write_timeout=3,
         )
         try:
             with conn.cursor() as cur:
@@ -98,16 +105,29 @@ def session_user(cookie_header: Optional[str]) -> Optional[dict]:
         finally:
             conn.close()
     except Exception:
+        # DB slow/unavailable: keep the last known session briefly so a brief
+        # stall does not blank every player dot or freeze the map.
+        if cached and cached[1] > now:
+            return cached[2]
         return None
-    if len(_member_cache) > 512:
-        _member_cache.clear()
-    _member_cache[token_hash] = (now + 2.0, user)
+    if len(_member_cache) > 2048:
+        for key in [k for k, v in _member_cache.items() if v[1] <= now]:
+            _member_cache.pop(key, None)
+        if len(_member_cache) > 2048:
+            _member_cache.clear()
+    _member_cache[token_hash] = (now + SESSION_CACHE_TTL, now + SESSION_STALE_TTL, user)
     return user
 
 
 def is_member(cookie_header: Optional[str]) -> bool:
     user = session_user(cookie_header)
     return bool(user and not user.get("disabled") and user.get("can_view_coords"))
+
+
+async def is_member_async(cookie_header: Optional[str]) -> bool:
+    # Run the MySQL lookup in a worker thread; a slow DB must never block the
+    # asyncio event loop (otherwise /ws and every request freeze together).
+    return await asyncio.to_thread(is_member, cookie_header)
 
 MAX_COORD = 30_000_000
 HISTORY_PER_USER = 2000
@@ -316,12 +336,19 @@ class ViewerHub:
         text = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         async with self.lock:
             targets = list(self.clients)
-        dead = []
-        for ws in targets:
+        if not targets:
+            return
+
+        async def _send(ws: WebSocket) -> Optional[WebSocket]:
             try:
-                await ws.send_text(text)
+                # A single stalled client must not freeze updates for everyone.
+                await asyncio.wait_for(ws.send_text(text), timeout=2.0)
+                return None
             except Exception:
-                dead.append(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send(ws) for ws in targets), return_exceptions=True)
+        dead = [r for r in results if r is not None]
         if dead:
             async with self.lock:
                 for ws in dead:
@@ -493,20 +520,21 @@ async def post_position(p: PositionIn):
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     cookie = ws.headers.get("cookie")
-    if not is_member(cookie):
+    if not await is_member_async(cookie):
         await ws.accept()
         await ws.close(code=4403)
         return
     await ws.accept()
     await hub.add(ws)
     try:
-        await ws.send_text(json.dumps(store.snapshot(), ensure_ascii=False, separators=(",", ":")))
+        snapshot = json.dumps(store.snapshot(), ensure_ascii=False, separators=(",", ":"))
+        await asyncio.wait_for(ws.send_text(snapshot), timeout=3.0)
         while True:
             try:
                 await asyncio.wait_for(ws.receive_text(), timeout=15)
             except asyncio.TimeoutError:
                 # periodically re-check permission so revocation cuts off an open stream
-                if not is_member(cookie):
+                if not await is_member_async(cookie):
                     await ws.close(code=4403)
                     break
     except WebSocketDisconnect:
@@ -520,7 +548,7 @@ async def websocket_endpoint(ws: WebSocket):
 @app.get("/tiles/players.json")
 async def squaremap_players(request: Request):
     """Serve tracked players in the squaremap players.json schema (members/admins only)."""
-    if not is_member(request.headers.get("cookie")):
+    if not await is_member_async(request.headers.get("cookie")):
         return {"max": 0, "players": []}
     players = []
     for item in list(store.latest.values()):
